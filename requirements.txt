@@ -1,0 +1,3 @@
+# Direct Python dependencies and development tools are owned by pyproject.toml.
+# R packages and installation: requirements.R
+-e .[dev]

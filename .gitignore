@@ -1,0 +1,14 @@
+.venv/
+.idea/
+__pycache__/
+*.pyc
+.pytest_cache/
+.jax_compilation_cache/
+trace_cov/
+
+# Local OS/editor noise
+.DS_Store
+
+# Editable installation metadata
+*.egg-info/
+.nudge/

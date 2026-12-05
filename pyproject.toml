@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nudge"
+version = "0.0.0"
+description = "Refit-free sensitivity analysis for lme4 mixed models."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy~=2.3.3",
+    "scipy~=1.16.2",
+    "jax~=0.7.1",
+    "pandas~=2.3.2",
+    "rpy2~=3.6.3",
+]
+
+[project.optional-dependencies]
+test = ["pytest~=8.4.2"]
+dev = ["nudge[test]", "mypy~=1.18.2", "matplotlib~=3.10.7"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["nudge*"]
+
+[tool.setuptools.package-data]
+nudge = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

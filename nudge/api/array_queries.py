@@ -104,8 +104,8 @@ def _result_arrays(baseline: FittedBaseline, count: int) -> dict[str, NDArray[np
 
 def _put_blocks(
     destination: Mapping[str, NDArray[np.float64]],
-    coordinates: Array,
-    b: Array,
+    coordinates: Array | NDArray[np.float64],
+    b: Array | NDArray[np.float64],
     start: int,
     stop: int,
 ) -> None:
@@ -287,14 +287,22 @@ def compute_second_order_sensitivity(
     first_arrays = _result_arrays(baseline, k)
     other_arrays = first_arrays if same else _result_arrays(baseline, k)
     second_arrays = _result_arrays(baseline, k)
-    for start, stop, batch in _direction_batches(arrays, count=k,
-        batch_size=baseline.snapshot.settings.second_order_batch_size, changes=changes,
-    ):
-        left, right, mixed = derivatives.second_order_batch(baseline, batch, count=stop - start, same=same)
-        _put_blocks(first_arrays, *left, start, stop)
+    size = baseline.snapshot.settings.second_order_batch_size
+    width = min(size, k)
+    for start, stop, batch in _direction_batches(arrays, count=k, batch_size=size, changes=changes):
+        # Reuse the compiled shape for a short last batch. Only real rows are copied out.
+        padding = width - (stop - start)
+        if padding:
+            batch = [None if a is None else np.pad(a, ((0, padding), (0, 0))) for a in batch]
+        left, right, mixed = derivatives.second_order_batch(baseline, batch, count=width, same=same)
+        outputs = [(first_arrays, left), (second_arrays, mixed)]
         if not same:
-            _put_blocks(other_arrays, *right, start, stop)
-        _put_blocks(second_arrays, *mixed, start, stop)
+            outputs.append((other_arrays, right))
+        for destination, (coordinates, modes) in outputs:
+            if padding:
+                coordinates = np.asarray(coordinates)[:, :-padding]
+                modes = np.asarray(modes)[:, :-padding]
+            _put_blocks(destination, coordinates, modes, start, stop)
     first = DirectionalSensitivity(**first_arrays)
     other = first if same else DirectionalSensitivity(**other_arrays)
     second = DirectionalSensitivity(**second_arrays)

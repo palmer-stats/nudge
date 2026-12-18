@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from os import PathLike
 from typing import TYPE_CHECKING
@@ -18,7 +19,7 @@ from nudge.fitted.family import _normalize_mode, _validate_n_agq
 from nudge.fitted.state import FittedState
 from nudge.lme4.results import Lme4FitResult, Lme4ModelBundle
 from nudge.sensitivity.baseline import FittedBaseline, prepare_fitted_baseline
-from nudge.validation import _validated_indices
+from nudge.validation import _validated_indices, float_vector
 
 if TYPE_CHECKING:
     from nudge.sparse.cholesky import SparseFactor
@@ -118,6 +119,32 @@ class SensitivityModel:
             if not bool(jnp.all(jnp.isfinite(value))):
                 raise ValueError(f"Non-finite {block} parameters")
         return self._state_arrays(state)
+
+    def at_state(self, state: Mapping[str, ArrayLike]) -> SensitivityModel:
+        """Prepare a new model at supplied estimates, without fitting or refining.
+
+        Supply beta, u and theta in fitted order for the same weights and offsets.
+        The optional b from fit_state() is ignored and recomputed from theta and u.
+        The caller is responsible for supplying a solution of the fitted equations.
+        """
+        if not isinstance(state, Mapping):
+            raise TypeError("state must be a mapping of fitted coordinates.")
+        required = {"beta", "u", "theta"}
+        if set(state) not in (required, required | {"b"}):
+            raise ValueError("state must contain beta, u and theta, with optional b.")
+
+        def coordinate(name: str, size: int) -> Array:
+            value = state[name]
+            if value is None or np.asarray(value).dtype.kind == "b":
+                raise ValueError(f"{name} must contain real fitted coordinates.")
+            return jnp.array(float_vector(value, name, size), copy=True)
+
+        # A fresh state carries neither the old factor nor the optimizer's diagnostics.
+        estimates = FittedState(beta=coordinate("beta", self.design.p),
+                                u=coordinate("u", self.design.q),
+                                theta=coordinate("theta", self._state.theta.size))
+        fit = Lme4FitResult(state=estimates, deviance=float("nan"), converged=None, n_agq=self.n_agq)
+        return _build_sensitivity_model(replace(self.bundle, fit=fit), settings=self.settings)
 
     def random_effect_design(
         self,

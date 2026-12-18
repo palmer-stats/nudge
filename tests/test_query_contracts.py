@@ -37,11 +37,14 @@ def test_trial_count_weight_policy_is_enforced_at_every_public_query():
         lambda: model.weight_change(rows=[0], keep=.5),
         lambda: nudge.compute_casewise_sensitivity(model, [0]),
         lambda: nudge.compute_directional_sensitivity(model, weights),
+        lambda: model.sensitivity(rows=[0]),
+        lambda: model.sensitivity(directions=weights),
         lambda: nudge.compute_scalar_sensitivity(model, target),
         lambda: nudge.compute_second_order_sensitivity(model, weight_directions=weights),
         lambda: nudge.compute_second_order_sensitivity(
             model, offset_directions=weights, other_weight_directions=weights),
         lambda: model.sensitivity(target=target),
+        lambda: model.sensitivity(target=target, as_array=True),
         lambda: model.sensitivity(target=target, rows=[0]),
         lambda: model.rank(target=target),
         lambda: model.curvature_matrix(weights, target=target),
@@ -54,6 +57,25 @@ def test_trial_count_weight_policy_is_enforced_at_every_public_query():
     zero = model.weight_change(rows=[0], keep=1.)
     assert zero._weights == ((0, 0.),)
     assert nudge.compute_casewise_sensitivity(model, []).theta.shape == (0, 1)
+
+
+def test_state_sensitivity_rejects_ambiguous_queries():
+    model = _dispatch_model()
+    target = model.custom_target(lambda beta, *args: beta[0], label="beta")
+    directions = np.ones((2, 5))
+    with pytest.raises(ValueError, match="directions"):
+        model.sensitivity(rows=[0], directions=directions)
+    with pytest.raises(ValueError, match="directions"):
+        model.sensitivity(target=target, directions=directions)
+    with pytest.raises(ValueError, match="wrt"):
+        model.sensitivity(wrt="other")
+    with pytest.raises(ValueError, match="target"):
+        model.sensitivity(as_array=True)
+    with pytest.raises(TypeError, match="boolean"):
+        model.sensitivity(target=target, as_array="False")
+    with pytest.raises(ValueError, match="model"):
+        _dispatch_model().sensitivity(target=target, as_array=True)
+    assert model.sensitivity(target=target, rows=[], as_array=True).shape == (0,)
 
 
 def test_derivative_series_shapes_factorials_direct_inputs_and_copies(monkeypatch):

@@ -114,14 +114,22 @@ def test_change_directions_are_packed_only_as_each_batch_runs(monkeypatch):
     result = nudge.compute_directional_sensitivity(model, changes=changes)
     np.testing.assert_array_equal(result.beta, np.ones((5, 2)))
     assert not expanded
+    batch_sizes = []
     def second(inputs, other):
+        batch_sizes.append(len(inputs['offset_directions']))
         first = respond(**inputs)
         return first, first, first
     monkeypatch.setattr(FittedBaseline, '_second_order_response', property(lambda _: second))
-    result = nudge.compute_second_order_sensitivity(model, changes=changes)
+    result = model.derivatives(changes, order=2)
+    assert batch_sizes == [2, 2, 2]
+    np.testing.assert_array_equal(result.second.beta, np.ones((5, 2)))
     assert result.other_first is result.first
     assert not expanded
     target = model.custom_target(lambda beta, *args: beta[0], label='beta')
+    with pytest.raises(ValueError, match='order=2'):
+        model.derivatives(changes, order=1)
+    with pytest.raises(ValueError, match='no target'):
+        model.derivatives(changes, order=2, target=target)
     query = nudge.TargetCurvature(model, target, batch_size=2)
     query._query = lambda **inputs: (respond(**inputs)[0][0], np.zeros(2))
     np.testing.assert_array_equal(query.evaluate(changes=changes)[0], np.ones(5))

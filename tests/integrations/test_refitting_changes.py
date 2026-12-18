@@ -83,6 +83,13 @@ def test_model_defaults_explicit_none_and_control_override(monkeypatch):
     assert calls[-1]['start_theta'] is calls[-1]['start_beta'] is calls[-1]['r_offset'] is None
     with pytest.raises(ValueError, match='from_model'):
         raw.fit(change)
+    bundle_refitter = nudge.WeightedRefitter.from_model(model.bundle, data=frame, control=options['control'])
+    bundle_refitter.fit(change.inputs()[0])
+    for key in ('start_theta', 'start_beta', 'r_weights', 'r_offset'):
+        np.testing.assert_array_equal(calls[-1][key], calls[0][key])
+    assert calls[-1]['control'] is options['control']
+    with pytest.raises(ValueError, match='prepared model'):
+        bundle_refitter.fit(change)
 
 
 def test_refitter_preserves_offsets_supplied_outside_imported_formula():

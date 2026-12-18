@@ -55,17 +55,23 @@ def test_compiled_first_order_batches_match_dense_equations(model):
 
     basis = jnp.eye(n)[rows]
     check(offsets, jnp.zeros_like(basis), basis)
+    check(prepared.sensitivity(rows=rows, wrt="offsets"), jnp.zeros_like(basis), basis)
     for selected in (rows, np.array([9, 2, 6, 4, 10, 6], dtype=np.int32), np.arange(5, dtype=np.int32)):
         result = nudge.compute_casewise_sensitivity(prepared, selected)
         np.testing.assert_array_equal(result.indices, selected)
         basis = jnp.eye(n)[selected]
         check(result, basis, jnp.zeros_like(basis))
+        batch = prepared.sensitivity(rows=selected)
+        np.testing.assert_array_equal(batch.indices, selected)
+        check(batch, basis, jnp.zeros_like(basis))
     directions = jnp.asarray(.1 * np.random.default_rng(81).normal(size=(5, n)))
     for multiplier in (1., .7):
         moving = multiplier * directions
         zeros = jnp.zeros_like(moving)
         check(nudge.compute_directional_sensitivity(prepared, moving), moving, zeros)
         check(nudge.compute_offset_sensitivity(prepared, directions=moving), zeros, moving)
+        check(prepared.sensitivity(directions=moving), moving, zeros)
+        check(prepared.sensitivity(directions=moving, wrt="offsets"), zeros, moving)
 
     target = prepared.custom_target(lambda beta, u, theta, b, w, o: beta[0] + .1 * jnp.sum(b) + w[0] * o[1], label="state and inputs")
     def output(state, w, o):
@@ -80,6 +86,12 @@ def test_compiled_first_order_batches_match_dense_equations(model):
         np.testing.assert_allclose(all_rows.derivative, expected, rtol=3e-5, atol=3e-7)
         np.testing.assert_allclose(requested.derivative, expected[ordering], rtol=3e-5, atol=3e-7)
         np.testing.assert_array_equal(requested.row, ordering)
+        gradient = prepared.sensitivity(target=target, wrt=wrt, as_array=True)
+        assert gradient.flags.writeable and gradient.dtype == np.float64
+        np.testing.assert_allclose(gradient, expected, rtol=3e-5, atol=3e-7)
+        gradient[:] = np.nan
+        subset = prepared.sensitivity(target=target, wrt=wrt, rows=rows, as_array=True)
+        np.testing.assert_allclose(subset, expected[rows], rtol=3e-5, atol=3e-7)
 
 
 def _assert_second_order_matches_dense(prepared, dw, do, ew=None, eo=None, *, check_contract=False):

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from numbers import Integral
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast, overload
 
 from jax import Array
 from numpy.typing import ArrayLike, NDArray
@@ -33,6 +34,7 @@ from nudge.sensitivity.target_projection import (
 from nudge.validation import require_finite
 
 if TYPE_CHECKING:
+    from nudge.api.array_queries import CasewiseSensitivity, DirectionalSensitivity, SecondOrderSensitivity
     from nudge.api.model import SensitivityModel
     from nudge.lme4.results import Lme4FitResult
 
@@ -79,19 +81,15 @@ def _sensitivity_values(
     *,
     rows: ArrayLike | None = None,
     wrt: str = "weights",
-) -> tuple[NDArray[np.int32], float | None, NDArray[np.float64]]:
+) -> tuple[NDArray[np.int32] | None, float | None, NDArray[np.float64]]:
     model = target._owner
-    if wrt not in ("weights", "offsets"):
-        raise ValueError("wrt must be 'weights' or 'offsets'.")
-    selected = _rows(model, rows, all_allowed=True)
-    if not selected.size:
+    selected = None if rows is None else _rows(model, rows)
+    if selected is not None and not selected.size:
         return selected, None, np.empty(0)
     if wrt == "weights":
         require_case_weights(model.design)
     derivatives = target._derivatives
-    values = target_case_response(
-        derivatives, None if rows is None else selected, offset=wrt == "offsets",
-    )
+    values = target_case_response(derivatives, selected, offset=wrt == "offsets")
     require_finite(derivatives.value, values)
     return selected, derivatives.value, np.asarray(values)
 
@@ -133,15 +131,30 @@ def _compute_directional_series(
     return coordinates, b, h, None if projected is None else projected.value
 
 
+@overload
+def derivatives(model: SensitivityModel, change: Change, *, order: int | np.integer,
+                target: Target | None = None) -> DerivativeSeries: ...
+
+
+@overload
+def derivatives(model: SensitivityModel, change: Sequence[Change], *, order: Literal[2],
+                target: None = None) -> SecondOrderSensitivity: ...
+
+
 def derivatives(
     model: SensitivityModel,
-    change: Change,
+    change: Change | Sequence[Change],
     *,
     order: int | np.integer,
     target: Target | None = None,
-) -> DerivativeSeries:
-    """Return actual state and optional target derivatives 1..order along one change."""
+) -> DerivativeSeries | SecondOrderSensitivity:
+    """Differentiate one change through order, or a batch of state changes to order two."""
     order = _positive_order(order)
+    if isinstance(change, Sequence):
+        if order != 2 or target is not None:
+            raise ValueError("A batch of changes requires order=2 and no target.")
+        from nudge.api.array_queries import compute_second_order_sensitivity
+        return compute_second_order_sensitivity(model, changes=change)
     require_model_owner(model, change, Change)
     if target is not None:
         require_model_owner(model, target, Target)
@@ -164,21 +177,65 @@ _SENSITIVITY_SCHEMA = {
 }
 
 
+@overload
+def sensitivity(model: SensitivityModel, *, target: Target, rows: ArrayLike | None = None,
+                wrt: str = "weights", as_array: Literal[False] = False) -> pd.DataFrame: ...
+
+
+@overload
+def sensitivity(model: SensitivityModel, *, target: Target, rows: ArrayLike | None = None,
+                wrt: str = "weights", as_array: Literal[True]) -> NDArray[np.float64]: ...
+
+
+@overload
+def sensitivity(model: SensitivityModel, *, target: None = None, rows: ArrayLike | None = None,
+                wrt: str = "weights") -> CasewiseSensitivity: ...
+
+
+@overload
+def sensitivity(model: SensitivityModel, *, target: None = None, directions: ArrayLike,
+                wrt: str = "weights") -> DirectionalSensitivity: ...
+
+
 def sensitivity(
     model: SensitivityModel,
     *,
-    target: Target,
+    target: Target | None = None,
     rows: ArrayLike | None = None,
     wrt: str = "weights",
-) -> pd.DataFrame:
-    """Return local derivatives for one target; rows=None means all fitted rows.
+    directions: ArrayLike | None = None,
+    as_array: bool = False,
+) -> pd.DataFrame | NDArray[np.float64] | CasewiseSensitivity | DirectionalSensitivity:
+    """Return a scalar target table, or all four derivative blocks without a target.
 
-    wrt is weights or offsets. No deletion sign or finite-change scaling is added.
+    With a target, as_array=True returns only its derivatives in row order.
+    Each selected row gives a separate unit derivative. For joint changes, pass
+    one additive weight or offset direction per row of a (K, N) matrix.
     """
+    if wrt not in ("weights", "offsets"):
+        raise ValueError("wrt must be 'weights' or 'offsets'.")
+    if directions is not None and (rows is not None or target is not None):
+        raise ValueError("Supply directions without rows or target.")
+    if not isinstance(as_array, bool):
+        raise TypeError("as_array must be a boolean.")
+    if as_array and target is None:
+        raise ValueError("as_array requires a scalar target.")
+    if target is None:
+        from nudge.api import array_queries
+
+        if isinstance(rows, Integral):
+            rows = [rows]
+        if wrt == "offsets":
+            return array_queries.compute_offset_sensitivity(model, indices=rows, directions=directions)
+        if directions is not None:
+            return array_queries.compute_directional_sensitivity(model, directions)
+        return array_queries.compute_casewise_sensitivity(model, rows)
     require_model_owner(model, target, Target)
-    selected, baseline, derivatives = _sensitivity_values(
-        target, rows=rows, wrt=wrt,
-    )
+    selected, baseline, derivatives = _sensitivity_values(target, rows=rows, wrt=wrt)
+    if as_array:
+        return derivatives.copy()
+    if selected is None:
+        selected = np.arange(len(derivatives), dtype=np.int32)
     source = source_row_names(model)
     count = len(selected)
     return _table(dict(row=selected, source_row=[source[i] for i in selected],

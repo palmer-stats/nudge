@@ -23,7 +23,7 @@ class Lme4FitResult:
 
     state: FittedState
     deviance: float
-    converged: bool = True
+    converged: bool | None = True  # None for estimates supplied without an optimizer run.
     optimizer: str | None = None
     message: str | None = None
     n_agq: int | None = None

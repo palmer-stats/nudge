@@ -87,16 +87,13 @@ def _rows(
     model: SensitivityModel,
     values: ArrayLike | None,
     *,
-    all_allowed: bool = False,
     unique: bool = False,
     nonempty: bool = False,
 ) -> NDArray[np.int32]:
     n = int(model.design.n_obs)
     if values is None:
-        if not all_allowed:
-            raise TypeError("Supply fitted-row positions.")
-        values = np.arange(n, dtype=np.int64)
-    elif isinstance(values, Integral) and not isinstance(values, (bool, np.bool_)):
+        raise TypeError("Supply fitted-row positions.")
+    if isinstance(values, Integral) and not isinstance(values, (bool, np.bool_)):
         values = [cast(int, values)]
     result = _validated_indices(values, n)
     if nonempty and not result.size:

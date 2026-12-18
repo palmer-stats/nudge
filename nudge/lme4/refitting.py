@@ -15,7 +15,7 @@ from nudge.fitted.family import GLMMFamily, _normalize_fit_options
 from nudge.lme4 import calls
 from nudge.lme4.calls import _to_r_data, _to_r_weights
 from nudge.lme4.extraction import _extract_fit_result
-from nudge.lme4.results import Lme4FitResult
+from nudge.lme4.results import Lme4FitResult, Lme4ModelBundle
 
 if TYPE_CHECKING:
     from nudge.api.model import SensitivityModel
@@ -44,29 +44,33 @@ class WeightedRefitter:
         self.control = control
         self.r_data = _to_r_data(data)
         self.n_obs = len(data)
-        self._model: SensitivityModel | None = None
+        self._model: SensitivityModel | Lme4ModelBundle | None = None
         self._starts: tuple[ArrayLike | None, ArrayLike | None] = (None, None)
         self._formula_offset = np.zeros(self.n_obs)
 
     @classmethod
     def from_model(
-        cls, model: SensitivityModel, *, data: pd.DataFrame,
+        cls, model: SensitivityModel | Lme4ModelBundle, *, data: pd.DataFrame,
         control: ro.ListVector | None = None,
     ) -> WeightedRefitter:
         """Reuse model options and original starts with source data in fitted-row order.
 
+        A fit_bundle() result supports raw weights without sensitivity preparation.
+        A prepared model additionally supports changes owned by that model.
         The caller preserves formula inputs and random-effect level identities.
         Factory setup evaluates formula offsets, without fitting a new model.
         """
         from nudge.api.model import SensitivityModel
-        if not isinstance(model, SensitivityModel):
-            raise TypeError("model must come from prepare_sensitivity_model().")
-        if len(data) != model.design.n_obs:
+        bundle = model.bundle if isinstance(model, SensitivityModel) else model
+        if not isinstance(bundle, Lme4ModelBundle):
+            raise TypeError("model must come from prepare_sensitivity_model() or fit_bundle().")
+        if len(data) != bundle.design.n_obs:
             raise ValueError("data must contain the fitted rows in their original order.")
-        result = cls(formula=model.bundle.formula, family=model.bundle.family,
-                     mode=model.bundle.mode, data=data, n_agq=model.n_agq, control=control)
+        fit = bundle.fit
+        result = cls(formula=bundle.formula, family=bundle.family,
+                     mode=bundle.mode, data=data, n_agq=fit.n_agq, control=control)
         result._model = model
-        result._starts = (model.theta, model.bundle.fit.beta if model.n_agq == 1 else None)
+        result._starts = (fit.theta, fit.beta if fit.n_agq == 1 else None)
         stats = calls._get_stats()
         frame = stats.model_frame(ro.r("lme4::subbars")(Formula(result.formula)),
                                   data=result.r_data, **{"na.action": stats.na_fail})
@@ -92,8 +96,8 @@ class WeightedRefitter:
             raise ValueError("weights are required for each refit.")
         offset = 0. if self._model is None else np.asarray(self._model.design.offset)
         if isinstance(weights, Change):
-            if self._model is None:
-                raise ValueError("Use WeightedRefitter.from_model() to fit a Change.")
+            if self._model is None or isinstance(self._model, Lme4ModelBundle):
+                raise ValueError("Use WeightedRefitter.from_model() with a prepared model to fit a Change.")
             require_model_owner(self._model, weights, Change)
             weights, offset = weights.inputs()
         # lme4 adds the formula offset; pass only the remaining external offset.

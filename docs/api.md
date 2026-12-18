@@ -34,6 +34,12 @@ an imported formula are retained. Each refit starts independently; explicit
 `start_beta=None` or `start_theta=None` omits that start. A per-fit `control=`
 overrides the captured control; explicit `None` uses lme4 defaults.
 
+For native refits alone, pass a `fit_bundle()` result to
+`WeightedRefitter.from_model(bundle, data=frame, control=control)`.
+This keeps the same starts and offsets without preparing sensitivity calculations.
+Use `refitter.fit(weights)` with raw weights in fitted-row order. Passing a
+`Change` requires the prepared model that created it.
+
 ```python
 refitter = nudge.WeightedRefitter.from_model(model, data=frame, control=control)
 change = model.weight_change(rows=[3, 7], keep=.8)
@@ -111,9 +117,12 @@ entropy_effect = model.effect(change, target=entropy, order=2)
 | `weight_change(rows=..., keep=...)` | Retain a fraction `[0, 1]` of original weights; rows must be nonempty and unique. |
 | `offset_change(rows=..., add=...)` | Finite additive offset change on the linear-predictor scale. |
 | `change(weight_deltas=..., offset_deltas=...)` | Additive `{row: delta}` mappings or dense fitted-row vectors; resulting weights must be nonnegative. |
-| `sensitivity(target=..., rows=None, wrt="weights")` | `wrt="weights"` or `"offsets"`; omitted rows select all, retaining explicit order/duplicates. |
+| `sensitivity(target=..., rows=None, wrt="weights", as_array=False)` | Select weight or offset derivatives. Omit rows for all cases. Explicit rows retain order and duplicates. Use `as_array=True` for just the derivative vector. |
+| `sensitivity(rows=None, wrt="weights")` | Without a target, return a `CasewiseSensitivity` with one row per selected observation for each parameter block. |
+| `sensitivity(directions=..., wrt="weights")` | Return a `DirectionalSensitivity` with one row per joint direction in a `(K, N)` matrix. |
 | `rank(target=..., by=None, keep=0, direction="absolute", top=10)` | First-order row/group screening; direction is absolute/increase/decrease. `top=None` returns all. |
 | `derivatives(change, order=..., target=None)` | `DerivativeSeries` of actual directional derivatives through the requested positive integral order. |
+| `derivatives(changes, order=2)` | For a sequence of changes, return `SecondOrderSensitivity`. Each block in `first` and `second` has one row per change in input order. The second derivative excludes the Taylor factor of one half. |
 | `effect(change, target=..., order=1)` | One-row Taylor prediction through the requested positive integral order. |
 | `curvature(change, target=..., other=None)` | Mixed derivative; omitted `other` repeats the direction. |
 | `curvature_matrix(weight_directions=None, target=..., offset_directions=None)` | Symmetric NumPy `(K, K)` array for `(K, N)` direction rows. |
@@ -135,7 +144,26 @@ for array queries or independent reference calculations.
 changes preserve the requested `keep * original_weight` endpoint exactly;
 reconstructing it from a delta can introduce floating-point cancellation.
 
-`sensitivity`, `rank`, `effect`, and `curvature` return pandas DataFrames.
+For first derivatives of the whole fitted state, omit the target. Both batch
+forms return `beta`, `u`, `theta`, and `b` arrays with one derivative per row.
+Use `rows` for separate unit changes and `directions` for additive changes to
+one or more inputs together. Each call uses the model's first-order batch size.
+
+```python
+import numpy as np
+
+cases = model.sensitivity(rows=[2, 9, 2])
+theta_derivatives = cases.theta[:, 0]
+directions = np.zeros((2, len(model.rows())))
+directions[0, [2, 9]] = -0.2
+directions[1, [3, 4]] = -0.5
+joint = model.sensitivity(directions=directions)
+```
+
+By default, `sensitivity(target=...)`, `rank`, `effect`, and `curvature` return pandas DataFrames.
+For repeated numerical work, `model.sensitivity(target=target, as_array=True)` returns
+an independent, writable float64 vector without constructing the table. This option
+requires a scalar target and supports both weights and offsets.
 `effect` reports `baseline`, `predicted_change`, and `predicted_value`;
 `second_order_correction` is missing for order 1. Curvature includes both first
 derivatives and the mixed second derivative.
@@ -198,6 +226,22 @@ fitted coordinate order. `model_scale_modes(theta, u)` applies Lambda and suppor
 JAX targets. `random_effect_design(theta=None, indices=None)` returns a copied
 sparse Z, or Z Lambda(theta), with optional fitted-row selection.
 
+`model.at_state(state)` prepares a new model at externally supplied estimates
+for the original design, weights and offsets. Pass `beta`, `u` and `theta` in
+fitted order, or a dictionary from `fit_state()`. Nudge recomputes `b` from
+`theta` and `u`, ignoring any supplied `b`. It keeps the calculation settings
+and rebuilds the factor and derivatives without running an optimizer.
+
+```python
+refined = model.at_state({"beta": beta, "u": u, "theta": theta})
+change = refined.weight_change(rows=[3], keep=0.8)
+prediction = refined.effect(change, target=refined.target("fixed", 0))
+```
+
+Create targets and changes on the new model. Check stationarity with
+`refined.diagnostics()` when using external estimates. Optimizer convergence
+is unknown (`None`) and the native deviance is unavailable (`NaN`).
+
 `outer_hessian()` copies the prepared Hessian: theta coordinates for Gaussian
 ML/nAGQ=0, beta then theta for nAGQ=1. `diagnostics()` returns objective,
 inner/outer scores, outer Hessian and the beta-profiled theta Hessian.
@@ -243,8 +287,7 @@ contains fitted beta/u/theta parameters and optimizer metadata.
 reports lme4's boundary warning independently of convergence and parameter values.
 Spherical modes `u` are required, including parameter-only refits; the sparse
 factor and its effective curvature are optional.
-To change parameters, construct a new `FittedState` without the old factor,
-then replace the result's `state`.
+For an existing model, use `model.at_state(state)` to change parameters.
 Parameter accessors return independent writable copies. Manual non-Gaussian
 results must supply the actual fitted `n_agq=0` or `1`.
 

@@ -61,6 +61,35 @@ def fitted_bundle():
     return load_configured_dataset(get_dataset_config("cbpp"), n_agq=1, strict=True).bundle
 
 
+def test_at_state_prepares_owned_estimates_without_refitting(fitted_bundle, monkeypatch):
+    model = nudge.prepare_sensitivity_model(bundle=fitted_bundle)
+    monkeypatch.setattr(bridge, "_fit_lme4_raw", lambda *a, **kw: pytest.fail("unexpected refit"))
+    state = model.fit_state()
+    original = state["theta"].copy()
+    state["theta"] *= 1.001  # The b copied from the original fit is now stale.
+    updated = model.at_state(state)
+    expected_b = model.model_scale_modes(state["theta"], state["u"])
+    state["theta"][:] = 0
+    np.testing.assert_allclose(updated.fit_state()["b"], expected_b)
+    np.testing.assert_array_equal(model.theta, original)
+    assert updated.design is model.design and updated.settings is model.settings
+    assert updated.bundle.fit.state.factor is not model.bundle.fit.state.factor
+    assert updated.bundle.fit.converged is None and np.isnan(updated.bundle.fit.deviance)
+
+    coordinates = model.fit_state()
+    del coordinates["b"]
+    restored = updated.at_state(coordinates)
+
+    def slope(owner):
+        return owner.sensitivity(target=owner.target("sd", 0), rows=[0, 1]).derivative
+
+    np.testing.assert_allclose(slope(restored), slope(model), rtol=1e-8, atol=1e-10)
+    with pytest.raises(ValueError, match="theta"):
+        model.at_state(dict(state, theta=[np.nan]))
+    with pytest.raises(ValueError, match="beta"):
+        model.at_state(dict(state, beta=[1.0]))
+
+
 def test_factor_consistency_rebuilds_a_wrong_factor(fitted_bundle, monkeypatch):
     import nudge.sensitivity.baseline as preparation
     measure = preparation.factor_residual

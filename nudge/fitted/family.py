@@ -107,17 +107,9 @@ class NormalizedResponse:
         object.__setattr__(self, "likelihood_constant", constant)
 
 
-def _binomial_response(
-    successes: jax.Array,
-    failures: jax.Array,
-    *,
-    trials_from_weights: bool,
-) -> NormalizedResponse:
-    trials = successes + failures
-    safe_trials = jnp.where(trials > 0, trials, 1.)
-    constant = (gammaln(trials + 1) - gammaln(successes + 1) - gammaln(failures + 1)) / safe_trials
-    scale = jnp.ones_like(trials) if trials_from_weights else trials
-    return NormalizedResponse(successes / safe_trials, trials, scale, constant, trials_from_weights)
+def _binomial_constant(trials: jax.Array, successes: jax.Array, failures: jax.Array) -> jax.Array:
+    log_choose = gammaln(trials + 1) - gammaln(successes + 1) - gammaln(failures + 1)
+    return log_choose / jnp.where(trials > 0, trials, 1.)
 
 
 def normalize_response(
@@ -142,8 +134,10 @@ def normalize_response(
             raise ValueError("Binomial successes/failures must be non-negative.")
         if not (np.any(successes > 0) or np.any(failures > 0)):
             raise ValueError("Binomial trials are all zero; at least one trial is required.")
-        return _binomial_response(jnp.array(successes, copy=True), jnp.array(failures, copy=True),
-                                  trials_from_weights=False)
+        s, f = jnp.array(successes, copy=True), jnp.array(failures, copy=True)
+        trials = s + f
+        y = s / jnp.where(trials > 0, trials, 1.)
+        return NormalizedResponse(y, trials, trials, _binomial_constant(trials, s, f), False)
 
     raw_y = float_vector(response, "response", n_obs)
     if raw_y is None:
@@ -157,9 +151,11 @@ def normalize_response(
             raise ValueError("Binomial proportions require weights to specify trials.")
         if not np.any(weights > 0):
             raise ValueError("Binomial trials are all zero; at least one trial is required.")
-        y = jnp.array(raw_y, copy=True)
+        # Reconstructing trials from two rounded counts can move an exact endpoint outside [0, 1].
         trials = jnp.array(weights, copy=True)
-        return _binomial_response(y * trials, (1 - y) * trials, trials_from_weights=True)
+        y = jnp.where(trials > 0, jnp.array(raw_y, copy=True), 0.)
+        constant = _binomial_constant(trials, y * trials, (1 - y) * trials)
+        return NormalizedResponse(y, trials, jnp.ones_like(trials), constant, True)
 
     y = jnp.array(raw_y, copy=True)
     ones = jnp.ones(n_obs, dtype=jnp.float64)

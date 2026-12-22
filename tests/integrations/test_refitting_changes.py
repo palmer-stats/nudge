@@ -84,12 +84,31 @@ def test_model_defaults_explicit_none_and_control_override(monkeypatch):
     with pytest.raises(ValueError, match='from_model'):
         raw.fit(change)
     bundle_refitter = nudge.WeightedRefitter.from_model(model.bundle, data=frame, control=options['control'])
-    bundle_refitter.fit(change.inputs()[0])
+    bundle_refitter.fit(change.input_values().weights)
     for key in ('start_theta', 'start_beta', 'r_weights', 'r_offset'):
         np.testing.assert_array_equal(calls[-1][key], calls[0][key])
     assert calls[-1]['control'] is options['control']
     with pytest.raises(ValueError, match='prepared model'):
         bundle_refitter.fit(change)
+
+
+def test_refitter_keeps_formula_offset_when_r_reuses_its_buffer(monkeypatch):
+    from nudge.lme4.calls import _get_stats
+
+    model, frame, options = make_higher_order_model('binomial', 1)
+    change = model.weight_change(rows=[0], keep=2)
+    # Simulate reuse of the temporary R vector without relying on GC timing.
+    buffer = ro.FloatVector(frame.off.to_numpy())
+    with monkeypatch.context() as patch:
+        patch.setattr(_get_stats(), 'model_offset', lambda data: buffer)
+        refitter = nudge.WeightedRefitter.from_model(model, data=frame, control=options['control'])
+
+    first = refitter.fit(change)
+    np.asarray(buffer)[:] = 0.5
+    repeated = refitter.fit(change)
+    assert first.converged and repeated.converged
+    for block in ('beta', 'u', 'theta'):
+        np.testing.assert_allclose(getattr(repeated, block), getattr(first, block), rtol=1e-9, atol=1e-10)
 
 
 def test_refitter_preserves_offsets_supplied_outside_imported_formula():

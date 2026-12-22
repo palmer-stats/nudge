@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING
 
 from numpy.typing import ArrayLike, NDArray
@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from nudge.fitted.inputs import Inputs
 from nudge.sensitivity.implicit_derivatives import second_directional
 from nudge.sensitivity.estimating_equations import inner_equations
 
@@ -22,13 +23,12 @@ def _inner_weight_equation(
 ) -> tuple[Callable[[jax.Array], jax.Array], jax.Array]:
     """Return inner equations as a function of weights, with state and offsets fixed."""
     snapshot = baseline.snapshot
-    state = snapshot.state
+    state, inputs = snapshot.state, snapshot.inputs
 
     def inner(raw: jax.Array) -> jax.Array:
-        return inner_equations(state.theta, state.beta, state.u, raw, snapshot,
-                               offset=snapshot.design.offset)
+        return inner_equations(state.theta, state.beta, state.u, inputs.replace(weights=raw), snapshot)
 
-    return inner, snapshot.design.weights
+    return inner, inputs.weights
 
 
 def linearize_case_weights(
@@ -52,17 +52,41 @@ def linearize_case_weights(
     return jnp.concatenate((inner_partial, outer_partial), axis=0)
 
 
+def complete_directions(inputs: Inputs, directions: Mapping[str, jax.Array]) -> Inputs:
+    """Expand a sparse direction batch only where JAX needs a full tangent."""
+    zero = jnp.zeros_like(next(iter(directions.values())))
+    return type(inputs)(*(directions.get(name, zero) for name in inputs._fields))
+
+
+def _active_equations(
+    baseline: FittedBaseline, names: Iterable[str],
+) -> tuple[Callable[..., jax.Array], jax.Array, dict[str, jax.Array]]:
+    """Leave inactive inputs constant in every JVP, including mixed derivatives."""
+    psi, inputs = baseline.snapshot.point
+
+    def equation(state: jax.Array, active: dict[str, jax.Array]) -> jax.Array:
+        return baseline.equations(state, inputs.replace(**active))
+
+    return equation, psi, {name: getattr(inputs, name) for name in names}
+
+
+def linearize_inputs(baseline: FittedBaseline, directions: Mapping[str, jax.Array]) -> jax.Array:
+    """Differentiate all active nonweight inputs in one forward pass."""
+    equation, psi, values = _active_equations(baseline, directions)
+    return jax.vmap(lambda d: jax.jvp(lambda x: equation(psi, x), (values,), (d,))[1])(directions).T
+
+
 def transpose_inputs(
     baseline: FittedBaseline,
     equation_cotangent: jax.Array,
     *,
-    offset: bool = False,
+    wrt: str = "weights",
 ) -> jax.Array:
-    """Apply G_x.T without constructing casewise Jacobian or state columns."""
-    if offset:
-        Psi, weights, offsets = baseline.snapshot.point
-        _, pullback = jax.vjp(lambda o: baseline.equations(Psi, weights, o), offsets)
-        return pullback(equation_cotangent)[0]
+    """Apply G_x.T for one named input without constructing casewise state columns."""
+    if wrt != "weights":
+        equation, psi, values = _active_equations(baseline, [wrt])
+        _, pullback = jax.vjp(lambda x: equation(psi, x), values)
+        return pullback(equation_cotangent)[0][wrt]
     inner, weights = _inner_weight_equation(baseline)
     _, pullback = jax.vjp(inner, weights)
     size = baseline.inner_size
@@ -70,60 +94,37 @@ def transpose_inputs(
             + baseline.outer.S_out_weights.T @ equation_cotangent[size:])
 
 
-def linearize_offsets(baseline: FittedBaseline, directions: jax.Array) -> jax.Array:
-    """G_o actions along rows of additive offset directions."""
-    Psi, weights, offsets = baseline.snapshot.point
-    return jax.vmap(
-        lambda d: jax.jvp(lambda o: baseline.equations(Psi, weights, o),
-                          (offsets,), (d,))[1]
-    )(directions).T
-
-
 def input_partials(
     baseline: FittedBaseline,
     indices: jax.Array | NDArray[np.int32] | None = None,
     *,
-    weight_directions: jax.Array | None = None,
-    offset_directions: jax.Array | None = None,
-    offset_indices: jax.Array | None = None,
+    wrt: str = "weights",
+    directions: Mapping[str, jax.Array] | None = None,
 ) -> jax.Array:
-    """Return selected G_w columns or combined G_w/G_o directional actions."""
-    snapshot = baseline.snapshot
-    if offset_indices is not None:
-        offset_directions = jnp.zeros((len(offset_indices), snapshot.design.n_obs), dtype=jnp.float64)
-        offset_directions = offset_directions.at[jnp.arange(len(offset_indices)), offset_indices].set(1.)
-    if offset_directions is not None:
-        k = offset_directions.shape[0]
-    elif weight_directions is not None:
-        k = weight_directions.shape[0]
-    else:
-        assert indices is not None
-        k = len(indices)
-    if k == 0:
-        return jnp.zeros((snapshot.design.p + snapshot.design.q + baseline.snapshot.state.theta.size, 0))
-    partial = None
-    if indices is not None or weight_directions is not None:
-        partial = linearize_case_weights(baseline, indices, directions=weight_directions)
-    if offset_directions is not None:
-        offset_partial = linearize_offsets(baseline, offset_directions)
-        partial = offset_partial if partial is None else partial + offset_partial
-    assert partial is not None
-    return partial
+    """Sum selected columns or joint directions before a single state solve."""
+    if indices is not None:
+        if wrt == "weights":
+            return linearize_case_weights(baseline, indices)
+        directions = {wrt: jax.nn.one_hot(indices, baseline.snapshot.design.n_obs, dtype=jnp.float64)}
+    if not directions:
+        return jnp.zeros((baseline.snapshot.point[0].size, 0))
+    active = dict(directions)
+    weights = active.pop("weights", None)
+    if weights is None:
+        return linearize_inputs(baseline, active)
+    partial = linearize_case_weights(baseline, None, directions=weights)
+    return partial + linearize_inputs(baseline, active) if active else partial
 
 
 def first_state_derivatives(
     baseline: FittedBaseline,
-    indices: jax.Array | NDArray[np.int32] | None = None,
+    indices: jax.Array | None = None,
     *,
-    weight_directions: jax.Array | None = None,
-    offset_directions: jax.Array | None = None,
-    offset_indices: jax.Array | None = None,
+    wrt: str = "weights",
+    directions: Mapping[str, jax.Array] | None = None,
 ) -> jax.Array:
-    """Solve G_Psi dPsi = -G_x dx, combining input partials before one solve."""
-    partial = baseline._input_partials(
-        indices, weight_directions=weight_directions,
-        offset_directions=offset_directions, offset_indices=offset_indices,
-    )
+    """Solve G_Psi dPsi = -G_x dx."""
+    partial = baseline._input_partials(indices, wrt=wrt, directions=directions)
     return baseline.solve(-partial) if partial.shape[1] else partial
 
 
@@ -131,16 +132,19 @@ def mixed_equation_rhs(
     baseline: FittedBaseline,
     left: jax.Array,
     right: jax.Array,
-    dw: jax.Array,
-    do: jax.Array,
-    ew: jax.Array,
-    eo: jax.Array,
+    left_inputs: Mapping[str, jax.Array],
+    right_inputs: Mapping[str, jax.Array],
 ) -> jax.Array:
-    """Shared second-directional fitted-equation term before any state solve."""
-    point = baseline.snapshot.point
-    return jax.vmap(lambda s, t: second_directional(
-        baseline.equations, point, s, t,
-    ))((left.T, dw, do), (right.T, ew, eo)).T
+    """Contract the second derivative with two batched state/input directions."""
+    equation, psi, active = _active_equations(baseline, left_inputs.keys() | right_inputs.keys())
+    zero = jnp.zeros_like(next(iter(left_inputs.values())))
+
+    def tangent(state: jax.Array, directions: Mapping[str, jax.Array]):
+        return state.T, {name: directions.get(name, zero) for name in active}
+
+    return jax.vmap(lambda s, t: second_directional(equation, (psi, active), s, t))(
+        tangent(left, left_inputs), tangent(right, right_inputs),
+    ).T
 
 
 def input_batches(
@@ -148,63 +152,45 @@ def input_batches(
     *,
     indices: NDArray[np.int32] | None = None,
     directions: NDArray[np.float64] | None = None,
-    offset: bool = False,
-) -> Iterator[tuple[int, int, dict[str, jax.Array]]]:
+    wrt: str = "weights",
+) -> Iterator[tuple[int, int, dict[str, object]]]:
     """Slice validated inputs; numerical work stays inside the retained kernels."""
     values = indices if indices is not None else directions
     assert values is not None
-    name = (("offset_indices" if offset else "indices") if indices is not None else
-            ("offset_directions" if offset else "weight_directions"))
     count = len(values)
     size = baseline.snapshot.settings.first_order_batch_size
     for start in range(0, count, size):
         stop = min(start + size, count)
-        yield start, stop, {name: jnp.asarray(values[start:stop])}
+        block = values[start:stop]
+        if indices is not None:
+            yield start, stop, {"indices": block, "wrt": wrt}
+        else:
+            yield start, stop, {"directions": {wrt: block}}
 
 
-def _direction_slice(
-    components: Sequence[NDArray[np.float64] | None],
-    start: int,
-    stop: int,
-) -> dict[str, jax.Array]:
-    """Omit inactive components before tracing a bounded direction block."""
-    inputs = {}
-    for name, value in zip(("weight_directions", "offset_directions"), components):
-        if value is not None:
-            block = value[start:stop]
-            if np.any(block):
-                inputs[name] = jnp.asarray(block)
-    return inputs
-
-
-def first_response_batch(
-    baseline: FittedBaseline,
-    components: Sequence[NDArray[np.float64] | None],
-    start: int,
-    stop: int,
-) -> jax.Array:
-    """Compute a bounded first state response without separate mode outputs."""
-    inputs = _direction_slice(components, start, stop)
-    if inputs:
-        return baseline._first_order_response(include_b=False, **inputs)[0]
-    snapshot = baseline.snapshot
-    return jnp.zeros((snapshot.design.p + snapshot.design.q + snapshot.state.theta.size,
-                      stop - start), dtype=jnp.float64)
+def active_directions(
+    components: Mapping[str, NDArray[np.float64]],
+) -> dict[str, NDArray[np.float64]]:
+    """Let the compiled kernel transfer just the nonzero host arrays."""
+    return {name: values for name, values in components.items() if np.any(values)}
 
 
 def second_order_batch(
     baseline: FittedBaseline,
-    components: Sequence[NDArray[np.float64] | None],
+    components: Mapping[str, NDArray[np.float64]],
+    other_components: Mapping[str, NDArray[np.float64]] | None,
     *,
     count: int,
-    same: bool,
 ) -> tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array]]:
-    """Evaluate one paired batch through the retained coordinate/mode kernel."""
-    inputs = _direction_slice(components[:2], 0, count)
-    other_inputs = None if same else _direction_slice(components[2:], 0, count)
+    """Evaluate one paired batch through the retained coordinate/mode kernel.
+
+    ``other_components=None`` repeats the primary direction.
+    """
+    inputs = active_directions(components)
+    other_inputs = None if other_components is None else active_directions(other_components)
     if inputs or other_inputs:
         return baseline._second_order_response(inputs, other_inputs)
     snapshot = baseline.snapshot
-    zero = (jnp.zeros((snapshot.design.p + snapshot.design.q + snapshot.state.theta.size, count)),
+    zero = (jnp.zeros((snapshot.point[0].size, count)),
             jnp.zeros((snapshot.design.q, count)))
     return zero, zero, zero

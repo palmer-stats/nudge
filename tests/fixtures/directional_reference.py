@@ -247,7 +247,7 @@ def polynomial_root(initial, w, o, data, *, residual_level=None):
     raise AssertionError('Independent 60-digit polynomial root did not converge.')
 
 
-def derivative_reference(model, dw, do, order=7):
+def derivative_reference(model, dw, do, order=7, *, dy=None, quadratic=None):
     data = reference_inputs(model)
     fitted = model.bundle.fit
     coordinates = np.concatenate((fitted.beta, fitted.u, fitted.theta))
@@ -261,10 +261,14 @@ def derivative_reference(model, dw, do, order=7):
         baseline_values = equations(Psi, [Polynomial(v, order) for v in data['w']],
                                     [Polynomial(v, order) for v in data['o']], data)
         levels = [Polynomial(value.c[0], order) for value in baseline_values]
-        solution = polynomial_root(Psi, w, o, data, residual_level=levels)
         zero_order = [Polynomial(v, 0) for v in coordinates]
         exact_root = polynomial_root(zero_order, [Polynomial(v, 0) for v in data['w']],
                                      [Polynomial(v, 0) for v in data['o']], data)
+        if dy is not None:
+            qy = np.zeros_like(dy) if quadratic is None else quadratic
+            data["y"] = [Polynomial([value, d, q][:order+1], order)
+                         for value, d, q in zip(data["y"], dy, qy, strict=True)]
+        solution = polynomial_root(Psi, w, o, data, residual_level=levels)
         if data.get('structure') == 'correlated':
             betas, u, thetas = solution[:2], solution[2:-3], solution[-3:]
             beta, theta = betas[0], thetas[0]

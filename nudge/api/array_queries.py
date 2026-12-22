@@ -4,18 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from typing import cast
 from weakref import ref
 
 from jax import Array
 from numpy.typing import ArrayLike, NDArray
-import jax.numpy as jnp
 import numpy as np
 
 from nudge.api.model import SensitivityModel
 from nudge.api.changes import Change
 from nudge.api.targets import Target
 from nudge.api.validation import (
-    _direction_array, _direction_arrays, require_case_weights, require_model_owner,
+    ResponseUnits, _direction_arrays, _input_direction, require_case_weights, require_input_rows,
+    require_model_owner, response_divisor,
 )
 from nudge.sensitivity import derivatives
 from nudge.sensitivity.baseline import FittedBaseline
@@ -47,7 +48,7 @@ class DirectionalSensitivity:
 class SecondOrderSensitivity:
     """Paired first derivatives and the mixed second derivative, one row per pair.
 
-    When both other-direction inputs are omitted, ``other_first is first``.
+    When all other-direction inputs are omitted, ``other_first is first``.
     Their NumPy arrays are shared and writable; copy an array before modifying
     it independently.
     """
@@ -75,24 +76,35 @@ def _validate_changes(model: SensitivityModel, changes: Sequence[Change]) -> Non
         raise ValueError("Supply at least one Change.")
     for change in changes:
         require_model_owner(model, change, Change)
-    if any(delta != 0 for change in changes for _, delta in change._weights):
+    if any(change._weights for change in changes):
         require_case_weights(model.design)
 
 
+Components = dict[str, NDArray[np.float64]]
+
+
 def _direction_batches(
-    components: Sequence[NDArray[np.float64] | None],
+    components: Components,
     *,
     count: int,
     batch_size: int,
     changes: Sequence[Change] | None = None,
-) -> Iterator[tuple[int, int, list[NDArray[np.float64] | None]]]:
-    """Expand sparse changes only for the current batch."""
+) -> Iterator[tuple[int, int, Components]]:
+    """Expand sparse edits in host memory for the current batch only."""
     for start in range(0, count, batch_size):
         stop = min(start + batch_size, count)
-        batch = [None if value is None else value[start:stop] for value in components]
-        if changes is not None:
-            packed = np.asarray([change.directions() for change in changes[start:stop]])
-            batch[:2] = [packed[:, 0], packed[:, 1]]
+        if changes is None:
+            batch = {name: a[start:stop] for name, a in components.items()}
+        else:
+            batch = {}
+            for row, change in enumerate(changes[start:stop]):
+                for name, entries in change._edits().items():
+                    if not entries:
+                        continue
+                    if name not in batch:
+                        batch[name] = np.zeros((stop - start, change._owner.design.n_obs))
+                    for i, delta in entries:
+                        batch[name][row, i] = delta
         yield start, stop, batch
 
 
@@ -110,8 +122,11 @@ def _put_blocks(
     stop: int,
 ) -> None:
     p, q = destination["beta"].shape[1], destination["u"].shape[1]
-    coordinate_rows = np.asarray(coordinates, dtype=np.float64).T
-    modes = np.asarray(b, dtype=np.float64).T
+    # Trim any padding after the transfer. Slicing device arrays dispatches
+    # a separate operation for each output and short final batch length.
+    count = stop - start
+    coordinate_rows = np.asarray(coordinates, dtype=np.float64).T[:count]
+    modes = np.asarray(b, dtype=np.float64).T[:count]
     for name, value in (("beta", coordinate_rows[:, :p]), ("u", coordinate_rows[:, p:p + q]),
                         ("theta", coordinate_rows[:, p + q:]), ("b", modes)):
         if not np.isfinite(value).all():
@@ -124,12 +139,11 @@ def _first_order_arrays(
     *,
     indices: NDArray[np.int32] | None = None,
     directions: NDArray[np.float64] | None = None,
-    offset: bool = False,
+    wrt: str = "weights",
     changes: Sequence[Change] | None = None,
 ) -> dict[str, NDArray[np.float64]]:
-    selected = indices
-    if selected is not None:
-        query_indices, inverse = np.unique(selected, return_inverse=True)
+    if indices is not None:
+        query_indices, inverse = np.unique(indices, return_inverse=True)
         count = len(query_indices)
     elif changes is not None:
         count = len(changes)
@@ -142,14 +156,17 @@ def _first_order_arrays(
             value.fill(0.)
         return arrays
     if changes is None:
-        batches = derivatives.input_batches(baseline,
-            indices=None if selected is None else query_indices,
-            directions=directions, offset=offset,
+        batches = derivatives.input_batches(
+            baseline, indices=None if indices is None else query_indices,
+            directions=directions, wrt=wrt,
         )
     else:
-        batches = ((start, stop, derivatives._direction_slice(batch, 0, stop - start))
-                   for start, stop, batch in _direction_batches((None, None), count=count,
-                       batch_size=baseline.snapshot.settings.first_order_batch_size, changes=changes))
+        def change_batches() -> Iterator[tuple[int, int, dict[str, object]]]:
+            for start, stop, batch in _direction_batches({}, count=count, changes=changes,
+                    batch_size=baseline.snapshot.settings.first_order_batch_size):
+                active = derivatives.active_directions(batch)
+                yield start, stop, {"directions": active} if active else {}
+        batches = change_batches()
     for start, stop, inputs in batches:
         if inputs:
             coordinates, b = baseline._first_order_response(**inputs)
@@ -158,22 +175,9 @@ def _first_order_arrays(
         else:
             for value in arrays.values():
                 value[start:stop] = 0.
-    if selected is not None and not np.array_equal(selected, query_indices):
+    if indices is not None and not np.array_equal(indices, query_indices):
         arrays = {name: value[inverse] for name, value in arrays.items()}
     return arrays
-
-
-def compute_casewise_sensitivity(
-    prepared: SensitivityModel,
-    indices: ArrayLike | None = None,
-) -> CasewiseSensitivity:
-    """Return raw-weight derivatives; omitted indices select all fitted rows."""
-    _require_prepared(prepared)
-    selected = _validated_indices(np.arange(prepared.design.n_obs) if indices is None else indices,
-                                  prepared.design.n_obs)
-    if selected.size:
-        require_case_weights(prepared.design)
-    return CasewiseSensitivity(indices=selected.copy(), **_first_order_arrays(prepared._baseline, indices=selected))
 
 
 def compute_directional_sensitivity(
@@ -182,40 +186,38 @@ def compute_directional_sensitivity(
     *,
     changes: Sequence[Change] | None = None,
 ) -> DirectionalSensitivity:
-    """Return state derivatives for weight arrays or joint weight/offset changes."""
-    _require_prepared(prepared)
+    """Return state derivatives for weight arrays or joint changes."""
     if changes is not None:
+        _require_prepared(prepared)
         if directions is not None:
             raise ValueError("Supply changes or directions, not both.")
         _validate_changes(prepared, changes)
         return DirectionalSensitivity(**_first_order_arrays(prepared._baseline, changes=changes))
     if directions is None:
         raise ValueError("Supply changes or directions.")
-    directions = _direction_array(directions, n_observations=prepared.design.n_obs, name="directions")
-    if np.any(directions):
-        require_case_weights(prepared.design)
-    return DirectionalSensitivity(**_first_order_arrays(prepared._baseline, directions=directions))
+    return cast(DirectionalSensitivity, _state_sensitivity(prepared, "weights", None, directions))
 
 
-def compute_offset_sensitivity(
-    prepared: SensitivityModel,
-    *,
-    indices: ArrayLike | None = None,
-    directions: ArrayLike | None = None,
+def _state_sensitivity(
+    prepared: SensitivityModel, wrt: str, indices: ArrayLike | None, directions: ArrayLike | None,
+    response_units: ResponseUnits | None = None,
 ) -> CasewiseSensitivity | DirectionalSensitivity:
-    """Differentiate total additive offsets; omitted selectors select all rows."""
+    """All native inputs use the same selectors and bounded first-order kernels."""
     _require_prepared(prepared)
-    if indices is not None and directions is not None:
-        raise ValueError("Supply indices or directions, not both.")
-    if indices is None and directions is None:
-        indices = np.arange(prepared.design.n_obs)
-    if indices is not None:
-        selected = _validated_indices(indices, prepared.design.n_obs)
-        arrays = _first_order_arrays(prepared._baseline, indices=selected, offset=True)
-        return CasewiseSensitivity(indices=selected.copy(), **arrays)
-    assert directions is not None
-    direction_array = _direction_array(directions, n_observations=prepared.design.n_obs, name="directions")
-    return DirectionalSensitivity(**_first_order_arrays(prepared._baseline, directions=direction_array, offset=True))
+    divisor = response_divisor(prepared, response_units, supplied=wrt == "responses")
+    if directions is not None:
+        if indices is not None:
+            raise ValueError("Supply indices or directions, not both.")
+        array = _input_direction(prepared.design, directions, wrt, divisor=divisor)
+        return DirectionalSensitivity(**_first_order_arrays(prepared._baseline, directions=array, wrt=wrt))
+    n = prepared.design.n_obs
+    selected = np.arange(n, dtype=np.int32) if indices is None else _validated_indices(indices, n)
+    require_input_rows(prepared.design, wrt, selected)
+    arrays = _first_order_arrays(prepared._baseline, indices=selected, wrt=wrt)
+    if divisor is not None:
+        for values in arrays.values():
+            values /= divisor[selected, None]
+    return CasewiseSensitivity(indices=selected.copy(), **arrays)
 
 
 def compute_scalar_sensitivity(
@@ -241,72 +243,66 @@ def compute_second_order_sensitivity(
     changes: Sequence[Change] | None = None,
     weight_directions: ArrayLike | None = None,
     offset_directions: ArrayLike | None = None,
+    response_directions: ArrayLike | None = None,
     other_weight_directions: ArrayLike | None = None,
     other_offset_directions: ArrayLike | None = None,
+    other_response_directions: ArrayLike | None = None,
+    response_units: ResponseUnits | None = None,
 ) -> SecondOrderSensitivity:
-    """Differentiate jointly in additive weight/offset directions.
+    """Differentiate jointly in additive weight, offset and response directions.
 
     Supply model-owned changes in result-row order, or direction arrays with
     shape (k, n). Changes cannot be combined with primary direction arrays.
     Missing components are zero.
-    If both other_* inputs are omitted, compute directional second derivatives.
+    If all other_* inputs are omitted, compute directional second derivatives.
     Otherwise pair corresponding rows; do not form all pair combinations.
     The `second` result contains the derivative, not half the Taylor correction.
     Safeguard and boundary activity is reported in prepared.diagnostics().
     """
     _require_prepared(prepared)
+    divisor = response_divisor(prepared, response_units, supplied=(
+        response_directions is not None or other_response_directions is not None))
+    primary = _direction_arrays(prepared.design, dict(weights=weight_directions,
+        offsets=offset_directions, responses=response_directions), divisor)
+    other = _direction_arrays(prepared.design, dict(weights=other_weight_directions,
+        offsets=other_offset_directions, responses=other_response_directions), divisor, other=True)
     if changes is not None:
-        if weight_directions is not None or offset_directions is not None:
+        if primary:
             raise ValueError("Supply changes or primary direction arrays, not both.")
         _validate_changes(prepared, changes)
-    elif weight_directions is None and offset_directions is None:
-        raise ValueError("Supply at least one primary weight or offset direction array.")
-    n = int(prepared.design.n_obs)
-    supplied = (weight_directions, offset_directions,
-                other_weight_directions, other_offset_directions)
-    names = ("weight_directions", "offset_directions",
-             "other_weight_directions", "other_offset_directions")
-    if changes is None:
-        arrays, shape = _direction_arrays(supplied, names, n_observations=n)
-        k = shape[0]
-    else:
         k = len(changes)
-        if other_weight_directions is None and other_offset_directions is None:
-            arrays = [None, None, None, None]
-        else:
-            other_directions, shape = _direction_arrays(supplied[2:], names[2:], n_observations=n)
-            if shape[0] != k:
-                raise ValueError("Other direction arrays must have one row per Change.")
-            arrays = [None, None, *other_directions]
-    if any(
-        value is not None and np.any(value != 0) for value in arrays[::2]
-    ):
-        require_case_weights(prepared.design)
-    same = arrays[2] is None and arrays[3] is None
+    elif primary:
+        k = len(next(iter(primary.values())))
+    else:
+        raise ValueError("Supply at least one primary direction array.")
+    if other and len(next(iter(other.values()))) != k:
+        if changes is not None:
+            raise ValueError("Other direction arrays must have one row per Change.")
+        raise ValueError("All supplied direction arrays must have identical shapes.")
+    same = not other
     baseline = prepared._baseline
     first_arrays = _result_arrays(baseline, k)
     other_arrays = first_arrays if same else _result_arrays(baseline, k)
     second_arrays = _result_arrays(baseline, k)
     size = baseline.snapshot.settings.second_order_batch_size
     width = min(size, k)
-    for start, stop, batch in _direction_batches(arrays, count=k, batch_size=size, changes=changes):
-        # Reuse the compiled shape for a short last batch. Only real rows are copied out.
+    for start, stop, batch in _direction_batches(primary, count=k, batch_size=size, changes=changes):
+        paired = {name: a[start:stop] for name, a in other.items()}
         padding = width - (stop - start)
         if padding:
-            batch = [None if a is None else np.pad(a, ((0, padding), (0, 0))) for a in batch]
-        left, right, mixed = derivatives.second_order_batch(baseline, batch, count=width, same=same)
+            for group in (batch, paired):
+                for name, value in group.items():
+                    group[name] = np.pad(value, ((0, padding), (0, 0)))
+        left, right, mixed = derivatives.second_order_batch(baseline, batch, paired or None, count=width)
         outputs = [(first_arrays, left), (second_arrays, mixed)]
         if not same:
             outputs.append((other_arrays, right))
         for destination, (coordinates, modes) in outputs:
-            if padding:
-                coordinates = np.asarray(coordinates)[:, :-padding]
-                modes = np.asarray(modes)[:, :-padding]
             _put_blocks(destination, coordinates, modes, start, stop)
     first = DirectionalSensitivity(**first_arrays)
-    other = first if same else DirectionalSensitivity(**other_arrays)
+    other_first = first if same else DirectionalSensitivity(**other_arrays)
     second = DirectionalSensitivity(**second_arrays)
-    return SecondOrderSensitivity(first=first, other_first=other, second=second)
+    return SecondOrderSensitivity(first=first, other_first=other_first, second=second)
 
 
 class TargetCurvature:
@@ -362,7 +358,7 @@ class TargetCurvature:
 
         N counts fitted rows; second has no Taylor factor of one half.
         """
-        components: tuple[NDArray[np.float64] | None, NDArray[np.float64] | None]
+        components: Components
         if changes is not None:
             if directions is not None:
                 raise ValueError("Supply changes or directions, not both.")
@@ -370,25 +366,23 @@ class TargetCurvature:
             if model is None:
                 raise ValueError("Changes must belong to this query's prepared model.")
             _validate_changes(model, changes)
-            count, components = len(changes), (None, None)
+            count, components = len(changes), {}
         else:
             if directions is None:
                 raise ValueError("Supply changes or directions.")
-            directions = _direction_array(directions, n_observations=self.n, name="directions")
-            if np.any(directions):
-                require_case_weights(self._snapshot.design)
-            count, components = len(directions), (directions, None)
+            directions = _input_direction(self._snapshot.design, directions, "weights")
+            count, components = len(directions), {"weights": directions}
         first, second = np.zeros(count), np.zeros(count)
         for start, stop, batch in _direction_batches(components, count=count,
             batch_size=self.batch_size, changes=changes,
         ):
-            inputs = derivatives._direction_slice(batch, 0, stop - start)
+            inputs = derivatives.active_directions(batch)
             if not inputs:
                 continue
             padding = self.batch_size - (stop - start)
             if padding:
-                inputs = {name: jnp.pad(value, ((0, padding), (0, 0))) for name, value in inputs.items()}
-            slope, curvature = self._query(**inputs)
+                inputs = {name: np.pad(value, ((0, padding), (0, 0))) for name, value in inputs.items()}
+            slope, curvature = self._query(inputs)
             first[start:stop] = np.asarray(slope)[:stop - start]
             second[start:stop] = np.asarray(curvature)[:stop - start]
         if not np.isfinite(first).all() or not np.isfinite(second).all():

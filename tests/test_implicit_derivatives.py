@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from nudge.fitted.inputs import Inputs
 from nudge.runtime import configure
 from nudge.sensitivity.implicit_derivatives import directional_derivatives
 
@@ -25,14 +26,15 @@ def test_callback_solve_retains_live_matrix_derivatives_through_seven():
         return jax.pure_callback(callback, jax.ShapeDtypeStruct(rhs.shape, rhs.dtype),
                                  rhs, vmap_method="sequential")
 
-    def equation(z, w, o):
+    def equation(z, inputs):
+        w = inputs.weights
         inverse = jax.lax.custom_linear_solve(
             lambda v: (1. + w) * v, jnp.array([2.]), retained, retained, symmetric=True,
         )
         return z + jnp.log1p(w) + inverse
 
     result = directional_derivatives(equation, lambda rhs: rhs,
-                                    (z0, w0, jnp.zeros(1)), dw, do, order=7)
+                                    (z0, Inputs(w0, do, do)), Inputs(dw, do, do), order=7)
     expected = [float(dw[0])**k * (
         (-1)**k * math.factorial(k - 1) / 1.3**k
         + (-1)**(k + 1) * 2. * math.factorial(k) / 1.3**(k + 1)

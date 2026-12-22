@@ -10,6 +10,7 @@ import jax.numpy as jnp
 
 from nudge.constants import CalculationSettings
 from nudge.fitted.design import FittedDesign
+from nudge.fitted.inputs import Inputs
 
 if TYPE_CHECKING:
     from nudge.sensitivity.snapshot import FittedSnapshot
@@ -62,9 +63,8 @@ def guarded_mean(
     raise ValueError(f"Unsupported family: {family}")
 
 
-def row_loglikelihood_from_mean(mu: jax.Array, snapshot: FittedSnapshot) -> jax.Array:
-    """Likelihood per effective trial/weight; response constants stay fixed."""
-    y = snapshot.design.response.y
+def row_loglikelihood_from_mean(mu: jax.Array, y: jax.Array, snapshot: FittedSnapshot) -> jax.Array:
+    """Likelihood per effective trial/weight. Response constants stay fixed."""
     constant = snapshot.design.response.likelihood_constant
     if snapshot.family.name == "binomial":
         mu = jnp.clip(mu, snapshot.settings.binomial_mean_margin, 1 - snapshot.settings.binomial_mean_margin)
@@ -75,7 +75,7 @@ def row_loglikelihood_from_mean(mu: jax.Array, snapshot: FittedSnapshot) -> jax.
     raise ValueError("Gaussian likelihood requires profiled scale assembly.")
 
 
-def likelihood_score(eta: jax.Array, weights_raw: jax.Array, snapshot: FittedSnapshot) -> jax.Array:
+def likelihood_score(eta: jax.Array, inputs: Inputs, snapshot: FittedSnapshot) -> jax.Array:
     """Weighted row likelihood derivative in eta, including both mean guards.
 
     Vector JVPs use the existing row formulas. Explicit design-transpose
@@ -83,14 +83,14 @@ def likelihood_score(eta: jax.Array, weights_raw: jax.Array, snapshot: FittedSna
     every nested fitted-equation derivative.
     """
     if snapshot.family.name == "gaussian":
-        return weights_raw * (snapshot.design.response.y - eta)
+        return inputs.weights * (inputs.responses - eta)
+
     def row_value(value: jax.Array) -> jax.Array:
         mu = guarded_mean(snapshot.family.name, value, settings=snapshot.settings)
-        return row_loglikelihood_from_mean(mu, snapshot)
+        return row_loglikelihood_from_mean(mu, inputs.responses, snapshot)
 
     _, score = jax.jvp(row_value, (eta,), (jnp.ones_like(eta),))
-    return likelihood_weights(snapshot.design, weights_raw) * score
-
+    return likelihood_weights(snapshot.design, inputs.weights) * score
 
 
 def compute_pwrss(residual: ArrayLike, weights: ArrayLike, u: ArrayLike) -> jax.Array:
@@ -107,32 +107,29 @@ def conditional_deviance(
     theta_arr: jax.Array,
     beta_arr: jax.Array,
     u_arr: jax.Array,
-    obs_weights_arr: jax.Array,
+    inputs: Inputs,
     snapshot: FittedSnapshot,
-    *,
-    offset: jax.Array,
 ) -> jax.Array:
     """GLMM -2 joint log-likelihood, or Gaussian scale-profiled deviance."""
-    eta = linear_predictor(theta_arr, beta_arr, u_arr, offset, snapshot)
+    eta = linear_predictor(theta_arr, beta_arr, u_arr, inputs.offsets, snapshot)
     mu = guarded_mean(snapshot.family.name, eta, settings=snapshot.settings)
-    weights = likelihood_weights(snapshot.design, obs_weights_arr)
+    weights = likelihood_weights(snapshot.design, inputs.weights)
     if snapshot.family.name == "gaussian":
-        pwrss = jnp.maximum(compute_pwrss(snapshot.design.response.y - mu, weights, u_arr),
+        pwrss = jnp.maximum(compute_pwrss(inputs.responses - mu, weights, u_arr),
                            snapshot.settings.pwrss_floor)
         return snapshot.design.n_obs * (1 + jnp.log(2 * jnp.pi) + jnp.log(pwrss / snapshot.design.n_obs))
-    return -2 * jnp.sum(weights * row_loglikelihood_from_mean(mu, snapshot)) + jnp.vdot(u_arr, u_arr)
+    return -2 * jnp.sum(weights * row_loglikelihood_from_mean(mu, inputs.responses, snapshot)) + jnp.vdot(u_arr, u_arr)
 
 
 def scale_variance(
     beta: jax.Array,
     u: jax.Array,
     theta: jax.Array,
-    weights: jax.Array,
-    offsets: jax.Array,
+    inputs: Inputs,
     snapshot: FittedSnapshot,
 ) -> jax.Array:
     """Recover Gaussian ML residual variance, or unit GLMM dispersion."""
     if snapshot.family.name != "gaussian":
         return jnp.asarray(1., dtype=jnp.float64)
-    eta = linear_predictor(theta, beta, u, offsets, snapshot)
-    return compute_pwrss(snapshot.design.response.y - eta, weights, u) / snapshot.design.n_obs
+    eta = linear_predictor(theta, beta, u, inputs.offsets, snapshot)
+    return compute_pwrss(inputs.responses - eta, inputs.weights, u) / snapshot.design.n_obs

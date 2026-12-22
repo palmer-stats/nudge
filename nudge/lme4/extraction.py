@@ -55,20 +55,22 @@ def _dataframe_from_model_frame(model_frame: ro.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(columns)
 
 
+def _copy_model_offset(model_frame: ro.DataFrame) -> np.ndarray | None:
+    """Own the offset before R can recycle the temporary model.offset() vector."""
+    offset = _get_stats().model_offset(model_frame)
+    if isinstance(offset, NULLType):
+        return None
+    return np.array(offset, dtype=np.float64, copy=True)
+
+
 def _extract_response_from_model_frame(
     model_frame: ro.DataFrame,
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
     """Extract response/weights/offset payloads from an lme4 model frame."""
     frame_colnames = list(model_frame.colnames)
     weights = np.asarray(model_frame.rx2("(weights)")) if "(weights)" in frame_colnames else None
-    stats = _get_stats()
-    r_offset = stats.model_offset(model_frame)
-    offset = (
-        None if isinstance(r_offset, NULLType)
-        else np.asarray(r_offset)
-    )
-
-    response_r = stats.model_response(model_frame)
+    offset = _copy_model_offset(model_frame)
+    response_r = _get_stats().model_response(model_frame)
     response_np = np.asarray(response_r)
     if isinstance(response_r, ro.FactorVector):
         # R's binomial initialization treats the first factor level as failure.

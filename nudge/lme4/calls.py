@@ -82,6 +82,7 @@ def _fit_lme4_raw(
     start_theta: ArrayLike | None = None,
     start_beta: ArrayLike | None = None,
     n_agq: int | None = None,
+    continuous_trials: ArrayLike | None = None,
 ) -> RS4:
     """Fit normalized options and converted R data; return the owned R fit."""
     if start_beta is not None and (family == "gaussian" or n_agq != 1):
@@ -102,10 +103,74 @@ def _fit_lme4_raw(
     if family == "gaussian":
         return lme4.lmer(r_formula, REML=False, **fit_kwargs)
     stats = _get_stats()
-    if family == "binomial":
-        r_family = stats.binomial()
+    if continuous_trials is not None:
+        r_family = _continuous_family()(family, ro.FloatVector(continuous_trials))
+    elif family == "binomial":
+        r_family = stats.binomial() if r_weights is None else _weighted_binomial()
     elif family == "poisson":
         r_family = stats.poisson()
     else:
         raise ValueError(f"Unsupported family: {family}")
     return lme4.glmer(r_formula, family=r_family, nAGQ=n_agq, **fit_kwargs)
+
+
+@cache
+def _binary_weight_risk():
+    """Use the same likelihood condition at initialization and on imported fits."""
+    return ro.r("""
+    function(y, weights, n)
+        any(weights > 0 & weights <= 0.5) &&
+        all(n == 0 | n == 1) && all(y == 0 | y == 1)
+    """)
+
+
+@cache
+def _weighted_binomial():
+    """Build a binomial family that keeps small Bernoulli case weights in the likelihood.
+
+    With only single trials, lme4 rounds the effective weight to a trial
+    count. A weight in (0, 0.5] then drops out of the likelihood but still
+    enters the mode solve. Two identical trials at half the weight give the
+    exact same Bernoulli log likelihood and force explicit trial counts.
+    Only the likelihood's internal n changes. The effective weights, original
+    model frame and hence Nudge's trial counts stay unchanged.
+    """
+    return ro.r("""
+    function(at_risk) function() {
+        fam <- stats::binomial()
+        fam$initialize <- substitute({
+            initialize
+            if (at_risk(y, weights, n)) n <- 2 * n
+        }, list(initialize = fam$initialize, at_risk = at_risk))
+        fam
+    }
+    """)(_binary_weight_risk())
+
+
+@cache
+def _continuous_family():
+    """Extend the count likelihood for fractional response checks.
+
+    A distinct name routes glmer through the family AIC instead of its compiled
+    integer densities. Binomial vector weights already include the fixed trials.
+    """
+    return ro.r("""
+    function(name, trials) {
+        if (name == "poisson") {
+            fam <- stats::poisson()
+            fam$aic <- function(y, n, mu, wt, dev)
+                -2 * sum(wt * (y * log(mu) - mu - lgamma(y + 1)))
+        } else {
+            fam <- stats::binomial()
+            fam$aic <- function(y, n, mu, wt, dev) {
+                s <- trials * y
+                f <- trials - s
+                ll <- lgamma(trials + 1) - lgamma(s + 1) - lgamma(f + 1) +
+                      s * log(mu) + f * log1p(-mu)
+                -2 * sum(wt * ll / ifelse(trials > 0, trials, 1))
+            }
+        }
+        fam$family <- paste0(name, "_continuous")
+        fam
+    }
+    """)

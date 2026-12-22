@@ -14,6 +14,7 @@ from jax.typing import ArrayLike
 import jax.numpy as jnp
 import numpy as np
 
+from nudge.fitted.inputs import TargetValues
 from nudge.api.parameters import _parameter_value, parameter_entries
 from nudge.api.validation import require_model_owner
 from nudge.sensitivity.likelihood import guarded_mean, scale_variance
@@ -44,17 +45,17 @@ class Target:
     def _derivatives(self) -> PreparedTarget:
         baseline = self._owner._baseline
         snapshot = baseline.snapshot
-        state, design = snapshot.state, snapshot.design
-        value = self._checked_value(*callback_arguments(
+        state = snapshot.state
+        value = self._checked_value(callback_arguments(
             snapshot, state.beta, state.u, state.theta,
-            design.weights, design.offset,
+            snapshot.inputs,
         ))
         return PreparedTarget(baseline, self._function, float(value))
 
-    def _checked_value(self, *args: Array) -> Array:
+    def _checked_value(self, values: TargetValues) -> Array:
         """Evaluate concrete values only; never call inside a JAX transform."""
         function = self._function if self._checked_function is None else self._checked_function
-        value = real_scalar(function(*args))
+        value = real_scalar(function(values))
         if not np.isfinite(np.asarray(value)):
             raise ValueError(f"Target {self.label!r} is not finite at the baseline.")
         return value
@@ -142,7 +143,7 @@ def _target_operand(model: SensitivityModel, value: TargetOperand) -> Target:
         raise ValueError("Target constants must be finite float64 values.") from exc
     if not np.isfinite(constant):
         raise ValueError("Target constants must be finite float64 values.")
-    return Target(model, lambda *args: jnp.asarray(constant, dtype=jnp.float64), repr(constant))
+    return Target(model, lambda values: jnp.asarray(constant, dtype=jnp.float64), repr(constant))
 
 
 def _composition(
@@ -156,12 +157,12 @@ def _composition(
     """Construct one expression, with separate traced and concrete evaluation."""
     functions = tuple(operand._function for operand in operands)
 
-    def evaluate(*args: Array) -> Array:
-        values = tuple(real_scalar(function(*args)) for function in functions)
+    def evaluate(state: TargetValues) -> Array:
+        values = tuple(real_scalar(fn(state)) for fn in functions)
         return real_scalar(function(*values))
 
-    def checked_evaluate(*args: Array) -> ArrayLike:
-        values = tuple(operand._checked_value(*args) for operand in operands)
+    def checked_evaluate(state: TargetValues) -> ArrayLike:
+        values = tuple(operand._checked_value(state) for operand in operands)
         if denominator is not None and float(values[denominator]) == 0.:
             raise ValueError(f"Denominator {operands[denominator].label!r} is zero at the baseline.")
         return function(*values)
@@ -199,29 +200,17 @@ def builtin_target_function(
         rows, values = ops.Zt_csc.column_entries([i])
         x_row, z_indices, z_values = design.X[i], rows[0], values[0]
 
-        def predictor(
-            beta: Array,
-            u: Array,
-            theta: Array,
-            b: Array,
-            weights: Array,
-            offsets: Array,
-        ) -> Array:
-            eta = x_row @ beta + z_values @ b[z_indices] + offsets[i]
+        def predictor(v: TargetValues) -> Array:
+            eta = x_row @ v.beta + z_values @ v.b[z_indices] + v.inputs.offsets[i]
             return eta if kind == "link" else guarded_mean(family, eta, settings=settings)
 
         return predictor
-    def evaluate(
-        beta: Array,
-        u: Array,
-        theta: Array,
-        b: Array,
-        weights: Array,
-        offsets: Array,
-    ) -> Array:
+
+    def evaluate(v: TargetValues) -> Array:
+        beta, u, theta, b, x = v
         rows = (tuple(ops.lambda_row(theta, i) for i in args)
                 if kind in ("sd", "variance", "correlation") else ())
-        scale2 = (scale_variance(beta, u, theta, weights, offsets, snapshot)
+        scale2 = (scale_variance(beta, u, theta, x, snapshot)
                   if kind in ("residual_sd", "sd", "variance") else None)
         return _parameter_value(kind, args, beta, u, theta, b,
                                 lambda_rows=rows, scale2=scale2)
@@ -263,13 +252,9 @@ def target(model: SensitivityModel, kind: str, key: int | np.integer | str | Non
         label += f": {record['name']}"
     return Target(model, builtin_target_function(model, kind, record["_coordinate_indices"]), label)
 
-def custom_target(model: SensitivityModel, function: ScalarTargetFunction, *, label: str) -> Target:
-    """Create a target from a pure, JAX-differentiable scalar callback.
 
-    The callback receives (beta, u, theta, b, weights, offsets), in fitted
-    coordinate order, with b = Lambda(theta) @ u. Return one real scalar.
-    Use JAX operations for value-dependent computation; do not mutate inputs.
-    """
+def custom_target(model: SensitivityModel, function: ScalarTargetFunction, *, label: str) -> Target:
+    """Create a scalar target from a pure JAX callback accepting one TargetValues."""
     if not callable(function):
         raise TypeError("function must be callable.")
     if not isinstance(label, str) or not label.strip():

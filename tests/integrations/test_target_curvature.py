@@ -34,10 +34,10 @@ def test_norm_curvature_across_batches(monkeypatch):
     monkeypatch.setattr(target_projection, "project_mode_first", unused_modes)
     monkeypatch.setattr(target_projection, "project_mode_mixed", unused_modes)
     import nudge.sensitivity.derivatives as derivatives
-    monkeypatch.setattr(derivatives, "linearize_offsets", lambda *args:
+    monkeypatch.setattr(derivatives, "linearize_inputs", lambda *args:
                         pytest.fail("weight-only compiled query differentiated offsets"))
     target = model.custom_target(
-        lambda beta, u, theta, b, w, o: jnp.linalg.norm(theta), label="norm")
+        lambda v: jnp.linalg.norm(v.theta), label="norm")
     prepared_target = target._derivatives
     traced_adjoint = jax.jit(lambda multiplier: prepared_target.adjoint * multiplier)(1.)
     assert not isinstance(prepared_target.adjoint, jax.core.Tracer)
@@ -52,7 +52,8 @@ def test_norm_curvature_across_batches(monkeypatch):
     np.testing.assert_allclose(second, expected, rtol=1e-8, atol=1e-10)
 
     general = target + model.custom_target(
-        lambda beta, u, theta, b, w, o: .1 * jnp.dot(b, b) + w[0]**2 + w[0]*o[1],
+        lambda v: (.1 * jnp.dot(v.b, v.b) + v.inputs.weights[0] ** 2
+                   + v.inputs.weights[0] * v.inputs.offsets[1]),
         label="mode and direct input terms")
     b0 = model.state()["b"]
     b1, b2 = public.first.b, public.second.b
@@ -99,8 +100,8 @@ def test_query_owners_are_collectible_with_another_model_alive():
             for name in ("beta", "u", "theta", "b"):
                 np.testing.assert_allclose(getattr(getattr(changed_mixed, part), name),
                                            scale * getattr(getattr(mixed, part), name), rtol=2e-9, atol=2e-11)
-        nudge.compute_offset_sensitivity(model, indices=[3, 1, 3])
-        nudge.compute_casewise_sensitivity(model, [3, 1, 3])
+        model.sensitivity(wrt="offsets", rows=[3, 1, 3])
+        model.sensitivity(rows=[3, 1, 3])
         model.sensitivity(target=output, rows=[3, 1, 3])
         model.sensitivity(target=output)
         model.sensitivity(target=output, wrt="offsets")

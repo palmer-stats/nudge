@@ -16,6 +16,7 @@ import scipy.sparse as sp
 from nudge.constants import CalculationSettings
 from nudge.fitted.design import FittedDesign
 from nudge.fitted.family import GLMMFamily
+from nudge.fitted.inputs import Inputs
 from nudge.fitted.state import FittedState
 from nudge.sensitivity.estimating_equations import inner_equations, outer_equation
 from nudge.sensitivity.implicit_derivatives import ResidualDerivative
@@ -69,37 +70,41 @@ class FittedBaseline:
     def outer_hessian(self) -> jax.Array:
         return self.outer.profile_cholesky @ self.outer.profile_cholesky.T
 
-    def equations(self, Psi: jax.Array, weights: jax.Array, offsets: jax.Array) -> jax.Array:
+    def equations(self, Psi: jax.Array, inputs: Inputs) -> jax.Array:
         """Evaluate G in inner/outer row order for Psi=(beta,u,theta)."""
-        return estimating_equations.fitted_equations(
-            Psi, weights, offsets, self.snapshot,
-        )
+        return estimating_equations.fitted_equations(Psi, inputs, self.snapshot)
 
     solve = linear_solve.solve
     solve_transpose = linear_solve.solve_transpose
 
-    def directional_derivatives(
-        self,
-        weights: ArrayLike,
-        offsets: ArrayLike,
-        *,
-        order: int,
-    ) -> jax.Array:
+    @cached_property
+    def _solve_direction(self) -> Callable[[jax.Array], jax.Array]:
+        """Reuse the fitted solve across directions and orders, with a fresh RHS."""
+        return jax.jit(self.solve)
+
+    @cached_property
+    def _solve_adjoint(self) -> Callable[[jax.Array], jax.Array]:
+        """Targets share the transpose solve for this fit."""
+        return jax.jit(self.solve_transpose)
+
+    def directional_derivatives(self, terms: Inputs, *, order: int) -> jax.Array:
         return implicit_derivatives.directional_derivatives(
-            self.equations, self.solve, self.snapshot.point,
-            jnp.asarray(weights), jnp.asarray(offsets), order=order,
-            kernels=self._directional_kernels,
+            self.equations, self._solve_direction, self.snapshot.point, terms,
+            order=order, kernels=self._directional_kernels,
         )
 
     _equation_diagnostics = cached_property(equation_diagnostics)
 
     @cached_property
     def _input_partials(self) -> Callable[..., jax.Array]:
-        return jax.jit(partial(derivatives.input_partials, self))
+        return jax.jit(partial(derivatives.input_partials, self), static_argnames=("wrt",))
 
     @cached_property
-    def _input_transpose(self) -> Callable[..., jax.Array]:
-        return jax.jit(partial(derivatives.transpose_inputs, self), static_argnames=("offset",))
+    def _input_gradient(self) -> Callable[..., jax.Array]:
+        """Fuse direct and adjoint terms for each input across scalar targets."""
+        def gradient(adjoint: jax.Array, direct: jax.Array, *, wrt: str) -> jax.Array:
+            return direct - derivatives.transpose_inputs(self, adjoint, wrt=wrt)
+        return jax.jit(gradient, static_argnames=("wrt",))
 
     @cached_property
     def _first_order_response(self) -> Callable[..., tuple[jax.Array, jax.Array | None]]:
@@ -233,12 +238,12 @@ def _prepare_outer_linearization(snapshot: FittedSnapshot) -> OuterLinearization
     """Differentiate explicit coordinates, then eliminate their inner response."""
     state = snapshot.state
     beta, u, theta = state.beta, state.u, state.theta
-    weights_raw, offsets = snapshot.design.weights, snapshot.design.offset
+    inputs = snapshot.inputs
     p = snapshot.design.p
     nagq1 = snapshot.outer_includes_beta
 
     def negative_inner(theta: jax.Array, beta: jax.Array) -> jax.Array:
-        return -inner_equations(theta, beta, u, weights_raw, snapshot, offset=offsets)
+        return -inner_equations(theta, beta, u, inputs, snapshot)
 
     if nagq1:
         theta_partial, beta_partial = jax.jit(jax.jacfwd(negative_inner, argnums=(0, 1)))(theta, beta)
@@ -254,11 +259,11 @@ def _prepare_outer_linearization(snapshot: FittedSnapshot) -> OuterLinearization
         inner_outer = jnp.concatenate((beta_outer, u_outer), axis=0)
 
     def G_out(theta: jax.Array, beta: jax.Array, u: jax.Array, weights: jax.Array) -> jax.Array:
-        return outer_equation(theta, beta, u, weights, snapshot, offset=offsets)
+        return outer_equation(theta, beta, u, inputs.replace(weights=weights), snapshot)
 
     H_out_theta, H_out_beta, H_out_u, S_out_weights = jax.jit(jax.jacrev(
         G_out, argnums=(0, 1, 2, 3),
-    ))(theta, beta, u, weights_raw)
+    ))(theta, beta, u, inputs.weights)
     H_out_in = H_out_u if nagq1 else jnp.concatenate((H_out_beta, H_out_u), axis=1)
     H_profile = (jnp.concatenate((H_out_beta, H_out_theta), axis=1) if nagq1 else H_out_theta)
     H_profile = H_profile + H_out_in @ inner_outer

@@ -54,10 +54,15 @@ def _int32_vector(values: ArrayLike, name: str) -> NDArray[np.int32]:
     return np.asarray(raw, dtype=np.int32)
 
 
+def _contains_boolean(value: object) -> bool:
+    """Check sequences before NumPy promotes mixed booleans and numbers."""
+    if isinstance(value, (list, tuple)):
+        return any(_contains_boolean(item) for item in value)
+    return isinstance(value, (bool, np.bool_)) or getattr(value, "dtype", None) == np.bool_
+
+
 def _validated_indices(indices: ArrayLike, n_obs: int) -> NDArray[np.int32]:
-    if isinstance(indices, (bool, np.bool_)) or (
-        isinstance(indices, (list, tuple)) and any(isinstance(v, (bool, np.bool_)) for v in indices)
-    ):
+    if _contains_boolean(indices):
         raise TypeError("Row selectors cannot contain booleans.")
     raw = np.asarray(indices)
     if raw.ndim != 1:

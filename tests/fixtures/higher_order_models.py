@@ -69,6 +69,31 @@ def joint_path(model):
 
 def composed_target(model):
     beta, sd = model.target("fixed", 0), model.target("sd", 0)
-    direct = model.custom_target(lambda beta, u, theta, b, w, o: w[0] * o[1], label="direct inputs")
+    direct = model.custom_target(lambda v: v.inputs.weights[0] * v.inputs.offsets[1], label="direct inputs")
     return model.combine(lambda beta, sd, direct: jnp.exp(beta) + jnp.log(sd) + direct,
                          beta, sd, direct, label="exp(beta)+log(sd)+w[0]o[1]")
+
+
+def refit_control(model, family):
+    """Tight PIRLS solves keep native second differences above optimizer noise."""
+    return nudge.make_fit_control(family=family, strict=True,
+                                  optimizer="bobyqa" if model.n_agq == 1 else "nloptwrap",
+                                  trust_region_tolerance=1e-8, pwrss_tolerance=1e-14)
+
+
+def check_shrinking_refits(predicted, refit):
+    """Compare both derivatives of the fitted state and target across four step sizes."""
+    center = refit(0.)
+    wanted = np.concatenate((predicted.beta, predicted.u, predicted.theta, predicted.b,
+                             predicted.target[:, None]), axis=1)
+    scale = np.maximum(np.max(np.abs(wanted), axis=0), 1e-4)
+    first_errors, second_errors = [], []
+    for step in (.8, .4, .2, .1):
+        plus, minus = refit(step), refit(-step)
+        first = (plus - minus) / (2 * step)
+        second = (plus + minus - 2 * center) / step**2
+        first_errors.append(np.max(np.abs(first - wanted[0]) / scale))
+        second_errors.append(np.max(np.abs(second - wanted[1]) / scale))
+    # The smallest step can amplify optimizer error, especially with correlated effects.
+    assert min(first_errors[1:]) < min(.02, first_errors[0]), first_errors
+    assert sum(error < .05 for error in second_errors[1:]) >= 2, second_errors

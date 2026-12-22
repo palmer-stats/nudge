@@ -1,7 +1,11 @@
 # nudge
 
-Nudge estimates local weight and offset effects in `lme4` mixed models,
-without refitting.
+Nudge differentiates a fitted `lme4` mixed model with respect to case
+weights, offsets and observed responses. Use it to [rank cases](examples/first_experiment.py),
+[measure response sensitivity](docs/sensitivity.md#response-sensitivity) or
+[study a nonlinear calibration](examples/custom_perturbation.py).
+One prepared fit supports gradients, mixed second derivatives and
+higher-order derivatives along a path.
 
 ## Install
 
@@ -24,8 +28,8 @@ source .venv/bin/activate
 python -m pip install --no-binary=rpy2-rinterface .
 ```
 
-`requirements.R` creates your personal R library and installs Matrix and lme4
-there. Python dependencies are declared in [pyproject.toml](pyproject.toml).
+`requirements.R` creates your personal R library and installs Matrix, lme4
+and reformulas there. Python dependencies are declared in [pyproject.toml](pyproject.toml).
 
 Activate `.venv` again when opening a new terminal. For development,
 `python -m pip install -r requirements.txt` installs the editable package with
@@ -42,7 +46,14 @@ python examples/first_experiment.py
 It prints the three highest-ranked rows for the `Days` coefficient in
 `sleepstudy` and predicts their joint 20% downweighting.
 
-Rows are zero-based; `model.rows()` maps them to R row names.
+Rows are zero-based. `model.rows()` maps them to R row names.
+
+To see how a nonlinear change in case weights affects the herd standard
+deviation in the binomial `cbpp` model, run the calibration example.
+
+```bash
+python examples/custom_perturbation.py
+```
 
 ## Use your own model
 

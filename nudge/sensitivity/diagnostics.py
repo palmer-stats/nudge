@@ -41,9 +41,9 @@ def factor_residual(snapshot: FittedSnapshot) -> float:
 
 def equation_diagnostics(baseline: FittedBaseline) -> tuple[jax.Array, float, float]:
     """Evaluate G and measure full G_Psi and transpose solves with bounded JVPs."""
-    Psi, weights, offsets = baseline.snapshot.point
+    Psi, inputs = baseline.snapshot.point
     p, q = baseline.snapshot.design.p, baseline.snapshot.design.q
-    scores, action = jax.linearize(lambda state: baseline.equations(state, weights, offsets), Psi)
+    scores, action = jax.linearize(lambda state: baseline.equations(state, inputs), Psi)
 
     # Three block-supported state probes plus one dense probe exercise coupling.
     positions = jnp.arange(Psi.size)
@@ -68,7 +68,7 @@ def equation_diagnostics(baseline: FittedBaseline) -> tuple[jax.Array, float, fl
 def numerical_diagnostics(self: FittedBaseline) -> dict[str, NDArray[np.float64] | float]:
     snapshot = self.snapshot
     beta, u, theta = snapshot.state.beta, snapshot.state.u, snapshot.state.theta
-    weights, offsets = snapshot.design.weights, snapshot.design.offset
+    inputs = snapshot.inputs
     p = snapshot.design.p
     scores, solve_residual, transpose_residual = self._equation_diagnostics
     inner, outer = scores[:self.inner_size], scores[self.inner_size:]
@@ -84,7 +84,7 @@ def numerical_diagnostics(self: FittedBaseline) -> dict[str, NDArray[np.float64]
         theta_hessian = tail @ tail.T
     else:
         theta_hessian = hessian
-    objective = conditional_deviance(theta, beta, u, weights, snapshot, offset=offsets) + cast(SparseFactor, snapshot.state.factor).logdet
+    objective = conditional_deviance(theta, beta, u, inputs, snapshot) + cast(SparseFactor, snapshot.state.factor).logdet
     result: dict[str, NDArray[np.float64] | float] = dict(
         inner_score=np.array(inner), outer_score=np.array(outer), objective=float(objective),
         inner_stationarity_residual=float(jnp.max(jnp.abs(scaled_inner), initial=0.)),
@@ -96,13 +96,13 @@ def numerical_diagnostics(self: FittedBaseline) -> dict[str, NDArray[np.float64]
     )
     if snapshot.inner_system is not None:
         result["inner_hessian_asymmetry"] = snapshot.inner_system.hessian_asymmetry
-    eta = linear_predictor(theta, beta, u, offsets, snapshot)
+    eta = linear_predictor(theta, beta, u, inputs.offsets, snapshot)
     mu = guarded_mean(snapshot.family.name, eta, settings=snapshot.settings)
-    raw = likelihood_weights(snapshot.design, weights) * _family_curvature(snapshot.family.name, mu)
+    raw = likelihood_weights(snapshot.design, inputs.weights) * _family_curvature(snapshot.family.name, mu)
     lt = snapshot.ops.Lambdat_csc
     diagonal_theta = np.unique(np.asarray(snapshot.ops.Lind)[np.asarray(lt.indices) == np.asarray(lt.col_ids)])
     result.update(
-        nonpositive_weight_count=int(jnp.count_nonzero(weights <= 0)),
+        nonpositive_weight_count=int(jnp.count_nonzero(inputs.weights <= 0)),
         nonpositive_covariance_diagonal_count=int(jnp.count_nonzero(theta[diagonal_theta] <= 0)),
         working_floor_count=int(jnp.count_nonzero(raw <= snapshot.settings.working_curvature_floor)),
         working_cap_count=int(jnp.count_nonzero(raw >= cast(float, snapshot.settings.working_curvature_cap))),
@@ -117,5 +117,5 @@ def numerical_diagnostics(self: FittedBaseline) -> dict[str, NDArray[np.float64]
                    | (mu <= snapshot.settings.poisson_mean_floor))
         result["mean_guarded_count"] = int(jnp.count_nonzero(guarded))
     else:
-        result["gaussian_pwrss"] = float(compute_pwrss(snapshot.design.response.y - eta, weights, u))
+        result["gaussian_pwrss"] = float(compute_pwrss(inputs.responses - eta, inputs.weights, u))
     return result

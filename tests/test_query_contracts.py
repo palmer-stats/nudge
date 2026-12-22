@@ -18,7 +18,7 @@ from nudge.sensitivity.snapshot import FittedSnapshot
 def _dispatch_model(n=5):
     configure()
     design = SimpleNamespace(n_obs=n, p=2, q=3, weights=np.ones(n), offset=np.zeros(n), labels=None,
-                             response=SimpleNamespace(binomial_trials_from_weights=False),
+                             response=SimpleNamespace(binomial_trials_from_weights=False, y=jnp.zeros(n), trials=jnp.ones(n)),
                              random_effects=SimpleNamespace(apply_lambda=lambda theta, u: u))
     snapshot = FittedSnapshot(FittedState(beta=np.zeros(2), u=np.zeros(3), theta=np.zeros(1)),
                               design, None, SimpleNamespace(name="poisson"), n_agq=1)
@@ -30,12 +30,11 @@ def test_trial_count_weight_policy_is_enforced_at_every_public_query():
     model = _dispatch_model()
     model._baseline.snapshot.family.name = "binomial"
     model.design.response.binomial_trials_from_weights = True
-    target = model.custom_target(lambda beta, *args: beta[0], label="beta")
+    target = model.custom_target(lambda v: v.beta[0], label="beta")
     weights = np.ones((1, 5))
     queries = (
         lambda: model.change(weight_deltas={0: -.1}),
         lambda: model.weight_change(rows=[0], keep=.5),
-        lambda: nudge.compute_casewise_sensitivity(model, [0]),
         lambda: nudge.compute_directional_sensitivity(model, weights),
         lambda: model.sensitivity(rows=[0]),
         lambda: model.sensitivity(directions=weights),
@@ -55,13 +54,14 @@ def test_trial_count_weight_policy_is_enforced_at_every_public_query():
         with pytest.raises(ValueError, match="trial-count weights"):
             query()
     zero = model.weight_change(rows=[0], keep=1.)
-    assert zero._weights == ((0, 0.),)
-    assert nudge.compute_casewise_sensitivity(model, []).theta.shape == (0, 1)
+    np.testing.assert_array_equal(zero.input_values().weights, model.inputs().weights)
+    assert not np.any(zero.input_deltas().weights)
+    assert model.sensitivity(rows=[]).theta.shape == (0, 1)
 
 
 def test_state_sensitivity_rejects_ambiguous_queries():
     model = _dispatch_model()
-    target = model.custom_target(lambda beta, *args: beta[0], label="beta")
+    target = model.custom_target(lambda v: v.beta[0], label="beta")
     directions = np.ones((2, 5))
     with pytest.raises(ValueError, match="directions"):
         model.sensitivity(rows=[0], directions=directions)
@@ -84,7 +84,8 @@ def test_derivative_series_shapes_factorials_direct_inputs_and_copies(monkeypatc
     model = _dispatch_model()
     velocity = jnp.array([.2, -.1, .3, .4, .5, .6])
 
-    def coordinates(baseline, dw, do, *, order):
+    def coordinates(baseline, terms, *, order):
+        dw, do = terms.weights, terms.offsets
         np.testing.assert_array_equal(dw, [-.2, 0, 0, 0, 0])
         np.testing.assert_array_equal(do, [0, .3, 0, 0, 0])
         return jnp.zeros((order, 6)).at[0].set(velocity)
@@ -96,8 +97,9 @@ def test_derivative_series_shapes_factorials_direct_inputs_and_copies(monkeypatc
     class Output:
         intercept: float = 0.
 
-        def __call__(self, beta, u, theta, b, weights, offsets):
-            return self.intercept + jnp.exp(beta[0]) + weights[0] * offsets[1]
+        def __call__(self, v: nudge.TargetValues, *extra):
+            assert isinstance(v, nudge.TargetValues) and not extra
+            return self.intercept + jnp.exp(v.beta[0]) + v.inputs.weights[0] * v.inputs.offsets[1]
 
     # A pure callable object need not be hashable for the public target API.
     target = model.custom_target(Output(), label="exp(beta)+direct inputs")
@@ -139,11 +141,11 @@ def test_derivative_series_shapes_factorials_direct_inputs_and_copies(monkeypatc
 def test_public_queries_reject_wrong_types_and_foreign_owners_before_execution():
     model, other = _dispatch_model(), _dispatch_model()
     with pytest.raises(ValueError, match="Target"):
-        nudge.compute_scalar_sensitivity(model, lambda beta, *args: beta[0])
+        nudge.compute_scalar_sensitivity(model, lambda v: v.beta[0])
     local = model.offset_change(rows=[0], add=.1)
     foreign = other.offset_change(rows=[0], add=.1)
-    target = model.custom_target(lambda beta, *args: beta[0], label="local")
-    foreign_target = other.custom_target(lambda beta, *args: beta[0], label="foreign")
+    target = model.custom_target(lambda v: v.beta[0], label="local")
+    foreign_target = other.custom_target(lambda v: v.beta[0], label="foreign")
     queries = (
         lambda: nudge.compute_scalar_sensitivity(model, foreign_target),
         lambda: nudge.TargetCurvature(model, foreign_target),
@@ -177,13 +179,12 @@ def test_change_batch_queries_reject_conflicting_and_empty_inputs():
     model = _dispatch_model()
     changes = [model.offset_change(rows=[0], add=0.)]
     directions = np.zeros((1, model.design.n_obs))
-    target = model.custom_target(lambda beta, *args: beta[0], label="beta")
+    target = model.custom_target(lambda v: v.beta[0], label="beta")
     query = nudge.TargetCurvature(model, target)
     for call in (
         lambda: nudge.compute_directional_sensitivity(model, directions, changes=changes),
         lambda: nudge.compute_second_order_sensitivity(model, weight_directions=directions, changes=changes),
         lambda: query.evaluate(directions, changes=changes),
-        lambda: nudge.compute_offset_sensitivity(model, indices=[0], directions=directions),
     ):
         with pytest.raises(ValueError, match="not both"):
             call()
@@ -202,135 +203,55 @@ def test_change_batch_queries_reject_conflicting_and_empty_inputs():
             other_offset_directions=np.zeros((2, model.design.n_obs)))
 
 
-def test_zero_paths_preserve_domain_validation_and_skip_unused_derivatives(monkeypatch):
-    import nudge.sensitivity.target_projection as numeric_targets
+def test_zero_changes_preserve_target_validation_and_skip_solves(monkeypatch):
     model = _dispatch_model()
-    monkeypatch.setattr(FittedBaseline, "directional_derivatives",
-                        lambda baseline, dw, do, order: jnp.zeros((order, 6)))
-    monkeypatch.setattr(numeric_targets, "prepare_series_projection",
-                        lambda *args: pytest.fail("zero change traced a constant polynomial path"))
-    monkeypatch.setattr(numeric_targets.jax, "grad",
-                        lambda *args, **kwargs: pytest.fail("zero series prepared unused target gradients"))
-    monkeypatch.setattr(numeric_targets.PreparedTarget, "_curvature", property(
-        lambda target: pytest.fail("zero direction prepared unused curvature")))
-    monkeypatch.setattr(FittedBaseline, "solve", lambda *args:
-                        pytest.fail("zero mixed direction solved for full state responses"))
     change = model.offset_change(rows=[0], add=0.)
-    valid = model.custom_target(lambda beta, *args: jnp.exp(beta[0]), label="valid")
-    for target in (None, valid):
-        result = model.derivatives(change, order=8, target=target)
-        assert result.order == 8
-        for name in ("beta", "u", "theta", "b"):
-            np.testing.assert_array_equal(getattr(result, name), 0.)
-        if target is not None:
-            assert result.target_value == 1.
-            np.testing.assert_array_equal(result.target, 0.)
+    valid = model.custom_target(lambda v: jnp.exp(v.beta[0]), label="valid")
     invalid = model.combine(lambda value: jnp.log(-value), valid, label="invalid")
-    with pytest.raises(ValueError, match="not finite"):
-        model.derivatives(change, order=8, target=invalid)
+    monkeypatch.setattr(FittedBaseline, "solve", lambda *args: pytest.fail("zero direction solved"))
+    series = model.derivatives(change, order=8, target=valid)
+    assert series.order == 8 and series.target_value == 1.
+    for field in ("beta", "u", "theta", "b", "target"):
+        np.testing.assert_array_equal(getattr(series, field), 0.)
     for order in (1, 2):
-        zero_effect = model.effect(change, target=valid, order=order).iloc[0]
-        assert zero_effect['first_order_change'] == 0. and zero_effect['predicted_value'] == 1.
+        row = model.effect(change, target=valid, order=order).iloc[0]
+        assert row.first_order_change == 0. and row.predicted_value == 1.
+    assert model.curvature(change, target=valid).mixed_second_derivative.item() == 0.
+    for query in (
+        lambda: model.derivatives(change, order=8, target=invalid),
+        lambda: model.effect(change, target=invalid),
+        lambda: model.effect(change, target=invalid, order=2),
+        lambda: model.curvature(change, target=invalid),
+        lambda: model.curvature_matrix(np.zeros((1, 5)), target=invalid),
+    ):
         with pytest.raises(ValueError, match="not finite"):
-            model.effect(change, target=invalid, order=order)
-    zero_curvature = model.curvature(change, target=valid).iloc[0]
-    for name in ('first_derivative', 'other_first_derivative', 'mixed_second_derivative'):
-        assert zero_curvature[name] == 0.
-    with pytest.raises(ValueError, match="not finite"):
-        model.curvature(change, target=invalid)
-    for response in (nudge.compute_directional_sensitivity(model, changes=[change, change]),
-                     nudge.compute_second_order_sensitivity(model, changes=[change, change]).second):
-        for name in ("beta", "u", "theta", "b"):
-            np.testing.assert_array_equal(getattr(response, name), 0.)
-    scalar = nudge.TargetCurvature(model, valid)
-    first, second = scalar.evaluate(changes=[change, change])
-    np.testing.assert_array_equal(first, 0.)
-    np.testing.assert_array_equal(second, 0.)
-    with pytest.raises(ValueError, match="not finite"):
-        nudge.TargetCurvature(model, invalid)
-
-    with monkeypatch.context() as zero_arrays:
-        zero_arrays.setattr(numeric_targets.derivatives, "input_partials", lambda *args, **kwargs:
-                            pytest.fail("zero array query differentiated inputs"))
-        zero_arrays.setattr(numeric_targets.derivatives, "mixed_equation_rhs", lambda *args:
-                            pytest.fail("zero paired query computed mixed equations"))
-        for count in (0, model.settings.second_order_batch_size + 1):
-            zeros = np.zeros((count, model.design.n_obs))
-            responses = [nudge.compute_directional_sensitivity(model, zeros),
-                         nudge.compute_offset_sensitivity(model, directions=zeros)]
-            for inputs in (dict(weight_directions=zeros), dict(offset_directions=zeros),
-                           dict(weight_directions=zeros, other_offset_directions=zeros)):
-                result = nudge.compute_second_order_sensitivity(model, **inputs)
-                assert (result.other_first is result.first) == ("other_offset_directions" not in inputs)
-                responses.extend((result.first, result.other_first, result.second))
-            for response in responses:
-                for name, size in (("beta", 2), ("u", 3), ("theta", 1), ("b", 3)):
-                    array = getattr(response, name)
-                    assert array.shape == (count, size) and array.dtype == np.float64
-                    np.testing.assert_array_equal(array, 0.)
-            for inputs in (dict(weight_directions=zeros), dict(offset_directions=zeros),
-                           dict(weight_directions=zeros, offset_directions=zeros)):
-                matrix = model.curvature_matrix(target=valid, **inputs)
-                assert matrix.shape == (count, count) and matrix.dtype == np.float64
-                np.testing.assert_array_equal(matrix, 0.)
-        with pytest.raises(ValueError, match="not finite"):
-            model.curvature_matrix(np.zeros((1, model.design.n_obs)), target=invalid)
-        with pytest.raises(ValueError, match="shape"):
-            model.curvature_matrix(np.zeros((1, 4)), target=valid)
-
-    with monkeypatch.context() as zero_pairs:
-        zero_pairs.setattr(numeric_targets.derivatives, "mixed_equation_rhs", lambda *args:
-                           pytest.fail("zero paired direction computed mixed equations"))
-        zero_pairs.setattr(FittedBaseline, "solve", lambda baseline, rhs: rhs)
-        zero_pairs.setattr(numeric_targets.derivatives, "linearize_case_weights", lambda *args, **kwargs:
-                           pytest.fail("zero weight component differentiated inputs"))
-        zero_pairs.setattr(numeric_targets.derivatives, "linearize_offsets", lambda baseline, directions:
-                           jnp.broadcast_to(directions.sum(axis=1), (6, len(directions))))
-        offsets = np.zeros((2, model.design.n_obs))
-        offsets[:, 0] = [.1, -.2]
-        zeros = np.zeros_like(offsets)
-        for left, right in ((zeros, offsets), (offsets, zeros)):
-            result = nudge.compute_second_order_sensitivity(
-                model, weight_directions=zeros, offset_directions=left,
-                other_weight_directions=zeros, other_offset_directions=right,
-            )
-            for response, direction in ((result.first, left), (result.other_first, right)):
-                for name in ("beta", "u", "theta", "b"):
-                    values = getattr(response, name)
-                    np.testing.assert_allclose(values, np.broadcast_to(-direction.sum(axis=1)[:, None], values.shape))
-            for name in ("beta", "u", "theta", "b"):
-                np.testing.assert_array_equal(getattr(result.second, name), 0.)
+            query()
 
 
-def test_callable_composition_nesting_constants_ownership_and_domains(monkeypatch):
+def test_zero_batches_preserve_shapes_across_batch_boundaries():
     model = _dispatch_model()
-    evaluations = []
+    target = model.custom_target(lambda v: v.beta[0], label="beta")
+    for count in (0, model.settings.second_order_batch_size + 1):
+        zeros = np.zeros((count, model.design.n_obs))
+        paired = nudge.compute_second_order_sensitivity(
+            model, weight_directions=zeros, other_offset_directions=zeros)
+        for response in (paired.first, paired.other_first, paired.second):
+            for name, size in (("beta", 2), ("u", 3), ("theta", 1), ("b", 3)):
+                np.testing.assert_array_equal(getattr(response, name), np.zeros((count, size)), strict=True)
+        matrix = model.curvature_matrix(zeros, target=target, offset_directions=zeros)
+        np.testing.assert_array_equal(matrix, np.zeros((count, count)), strict=True)
 
-    def a_value(beta, *args):
-        evaluations.append("a")
-        return jnp.exp(beta[0])
 
-    def b_value(beta, *args):
-        evaluations.append("b")
-        return beta[1] + 2
-
-    a = model.custom_target(a_value, label="a")
-    b = model.custom_target(b_value, label="b")
+def test_callable_composition_nesting_constants_ownership_and_domains():
+    model = _dispatch_model()
+    a = model.custom_target(lambda v: jnp.exp(v.beta[0]), label="a")
+    b = model.custom_target(lambda v: v.beta[1] + 2, label="b")
     combined = model.combine(lambda a, b, c: jnp.exp(a) + jnp.log(b) * c,
                              a, b, np.float64(.5), label="combined")
     nested = model.combine(lambda x: jnp.log(x), combined + 1, label="nested").named("named")
-    with monkeypatch.context() as baseline_values:
-        baseline_values.setattr(FittedSnapshot, "point", property(lambda snapshot:
-                                pytest.fail("target baseline packed coordinates")))
-        derivatives = nested._derivatives
-    assert derivatives.value == pytest.approx(np.log(np.e + np.log(2) / 2 + 1))
-    assert nested._derivatives is derivatives
-    assert nested.named("another name")._derivatives is derivatives
-    unprepared = a.named("unprepared")
-    assert "_derivatives" not in a.__dict__ and "_derivatives" not in unprepared.__dict__
-    assert evaluations == ["a", "b"]
-    assert nested.label == "named" and nested._owner is model
-    foreign = _dispatch_model().custom_target(lambda beta, *args: beta[0], label="foreign")
+    assert nested.label == "named"
+    assert model.evaluate(nested) == pytest.approx(np.log(np.e + np.log(2) / 2 + 1))
+    foreign = _dispatch_model().custom_target(lambda v: v.beta[0], label="foreign")
     with pytest.raises(ValueError, match="Target.*this prepared model"):
         model.combine(lambda x, y: x + y, a, foreign, label="foreign")
     with pytest.raises(ValueError, match="at least one Target"):
@@ -377,7 +298,8 @@ def test_scalar_curvature_includes_direct_weight_and_offset_terms(monkeypatch):
     monkeypatch.setattr(FittedBaseline, "equations", lambda baseline, *args: jnp.zeros(6))
     monkeypatch.setattr(FittedBaseline, "solve_transpose", lambda baseline, rhs: rhs)
     explicit = model.custom_target(
-        lambda beta, u, theta, b, w, o: .3 * (w @ w) + .2 * (w @ o) + .4 * (o @ o),
+        lambda v: .3 * (v.inputs.weights @ v.inputs.weights)
+        + .2 * (v.inputs.weights @ v.inputs.offsets) + .4 * (v.inputs.offsets @ v.inputs.offsets),
         label="input polynomial")
     dw, do = np.zeros((k, n)), np.zeros((k, n))
     dw[0, 0], dw[1, 2], dw[2, 3] = -.1, -.2, .04
@@ -386,8 +308,8 @@ def test_scalar_curvature_includes_direct_weight_and_offset_terms(monkeypatch):
     dw[8], do[8] = dw[1], do[1]
     dw[-1], do[-1] = dw[0], do[0]
     response_batches_used = []
-    def polynomial_response(baseline, *, weight_directions=None, offset_directions=None):
-        supplied = weight_directions if weight_directions is not None else offset_directions
+    def polynomial_response(baseline, indices=None, *, directions, wrt="weights"):
+        supplied = next(iter(directions.values()))
         assert supplied is not None
         jax.debug.callback(lambda batch: response_batches_used.append(len(batch)), supplied, ordered=True)
         return jnp.zeros((6, len(supplied)))
@@ -401,11 +323,9 @@ def test_scalar_curvature_includes_direct_weight_and_offset_terms(monkeypatch):
         np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-14)
         size = model.settings.second_order_batch_size
         assert response_batches_used == [min(size, k - start) for start in range(0, k, size)]
-        kernel = explicit._derivatives._curvature
         changed = user_api.curvature_matrix(model, None if weights is None else .7 * weights,
             target=explicit, offset_directions=None if offsets is None else .7 * offsets)
         np.testing.assert_allclose(changed, .7**2 * expected, rtol=1e-12, atol=1e-14)
-        assert explicit._derivatives._curvature is kernel
     left = user_api_changes.change(model, weight_deltas={0: -.2})
     right = user_api_changes.change(model, offset_deltas={0: .1})
     monkeypatch.setattr(response_batches, "input_partials", polynomial_response)

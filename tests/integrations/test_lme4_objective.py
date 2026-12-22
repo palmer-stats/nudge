@@ -79,9 +79,8 @@ def test_nagq1_outer_score_and_hessian_match_lme4_stage2() -> None:
             jnp.asarray(theta),
             jnp.asarray(shifted_beta),
             shifted_snapshot.state.u,
-            shifted_snapshot.design.weights,
+            shifted_snapshot.inputs,
             shifted_snapshot,
-            offset=shifted_snapshot.design.offset,
         )
     )
     np.testing.assert_allclose(score, central_gradient(outer), rtol=2e-3, atol=2e-4)

@@ -84,11 +84,10 @@ def parameters(model: SensitivityModel, kind: str = "fixed") -> pd.DataFrame:
     snapshot = model._baseline.snapshot
     ops = snapshot.ops
     beta, u, theta = snapshot.state.beta, snapshot.state.u, snapshot.state.theta
-    weights, offsets = snapshot.design.weights, snapshot.design.offset
     b = ops.apply_lambda(theta, u) if kind == "random" else None
     scale2 = None
     if kind in ("residual_sd", "sd", "variance"):
-        scale2 = scale_variance(beta, u, theta, weights, offsets, snapshot)
+        scale2 = scale_variance(beta, u, theta, snapshot.inputs, snapshot)
     lambda_rows = {}
 
     def lambda_row(index: int) -> Array:

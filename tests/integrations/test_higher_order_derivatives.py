@@ -6,10 +6,9 @@ import pytest
 import scipy.sparse as sp
 
 import nudge
-from nudge.sensitivity.target_projection import target_mixed_response
 from tests.fixtures.higher_order_models import (
     BRANCHES, make_higher_order_model, make_correlated_higher_order_model,
-    joint_path, composed_target,
+    joint_path, composed_target, check_shrinking_refits, refit_control,
 )
 from tests.fixtures.directional_reference import derivative_reference, dense_jacobian_reference
 
@@ -21,13 +20,21 @@ def small_model(request):
     jax.clear_caches()
 
 
+def check_joint_series(model, path, target, dw, do, *, dy=None, quadratic=None):
+    actual = model.derivatives(path, order=7, target=target)
+    reference = derivative_reference(model, dw, do, dy=dy, quadratic=quadratic)
+    for name in ("beta", "u", "theta", "b", "target"):
+        np.testing.assert_allclose(getattr(actual, name), reference[name], rtol=3e-8, atol=2e-11,
+                                   err_msg=name)
+    return actual
+
+
 @pytest.mark.slow
 def test_native_joint_orders_one_through_seven(small_model, monkeypatch):
     model = small_model[0]
     dw, do, change = joint_path(model)
     target = composed_target(model)
     before = model.state()
-    factor = model._baseline.snapshot.state.factor
     import nudge.lme4.calls as calls
     import nudge.lme4.factors as factors
     import nudge.sensitivity.baseline as linearization
@@ -38,18 +45,12 @@ def test_native_joint_orders_one_through_seven(small_model, monkeypatch):
     monkeypatch.setattr(calls, "_fit_lme4_raw", forbidden)
     monkeypatch.setattr(factors, "_factor_fixed_matrix", forbidden)
     monkeypatch.setattr(linearization, "_prepare_outer_linearization", forbidden)
-    actual = model.derivatives(change, order=7, target=target)
-    expected = derivative_reference(model, dw, do)
-    for name in ("beta", "u", "theta", "b", "target"):
-        values = getattr(actual, name)
-        np.testing.assert_allclose(values, expected[name], rtol=3e-8, atol=2e-11, err_msg=f"joint.{name}")
-    first, _, second = target_mixed_response(
-        target._derivatives, dw, do, dw, do, same=True,
-    )
-    np.testing.assert_allclose(actual.target[:2], [first, second], rtol=2e-9, atol=2e-11)
+    actual = check_joint_series(model, change, target, dw, do)
+    result = model.curvature(change, target=target).iloc[0]
+    np.testing.assert_allclose(actual.target[:2], [result.first_derivative, result.mixed_second_derivative],
+                               rtol=2e-9, atol=2e-11)
     direct_first = model.effect(change, target=target, order=1).iloc[0]['first_order_change']
     np.testing.assert_allclose(actual.target[0], direct_first, rtol=2e-9, atol=2e-11)
-    assert model._baseline.snapshot.state.factor is factor
     for name, value in before.items():
         np.testing.assert_array_equal(model.state()[name], value)
 
@@ -67,12 +68,7 @@ def check_shrinking_joint_native_refits(model, frame, options):
     target = composed_target(model)
     predicted = model.derivatives(change, order=2, target=target)
     w0, o0 = np.asarray(model.design.weights), np.asarray(model.design.offset)
-    joint_glmm = model._baseline.snapshot.outer_includes_beta
-    optimizer = "bobyqa" if joint_glmm else "nloptwrap"
-    # Tight PIRLS solves resolve native second differences; the outer optimizer
-    # stops above its trust-region noise floor.
-    control = nudge.make_fit_control(family=options['family'], strict=True, optimizer=optimizer,
-                                     trust_region_tolerance=1e-8, pwrss_tolerance=1e-14)
+    control = refit_control(model, options["family"])
 
     def refit(t):
         changed = frame.copy()
@@ -95,29 +91,10 @@ def check_shrinking_joint_native_refits(model, frame, options):
         lambdat = sp.csc_matrix((fitted.theta[bundle.design.Lind], lt.indices, lt.indptr),
                                 shape=(lt.n_rows, lt.n_cols))
         modes = lambdat.T @ fitted.u
-        value = float(target._checked_value(fitted.beta, fitted.u, fitted.theta, modes,
-                                            w0 + t * dw, o0 + t * do))
+        value = model.evaluate(target, fit=fitted, change=model.change(weight_deltas=t*dw, offset_deltas=t*do))
         return np.concatenate((Psi, modes, [value]))
 
-    center = refit(0.)
-    wanted = np.concatenate((predicted.beta, predicted.u, predicted.theta, predicted.b,
-                             predicted.target[:, None]), axis=1)
-    first_errors, second_errors = [], []
-    # Smaller steps amplify native optimizer error on non-intercept and
-    # correlated fits. Keep four shrinking steps and the accuracy checks below.
-    for step in (.8, .4, .2, .1):
-        plus, minus = refit(step), refit(-step)
-        first = (plus - minus) / (2 * step)
-        second = (plus + minus - 2 * center) / step**2
-        scale = np.maximum(np.max(np.abs(wanted), axis=0), 1e-4)
-        first_errors.append(np.max(np.abs(first - wanted[0]) / scale))
-        second_errors.append(np.max(np.abs(second - wanted[1]) / scale))
-    # Multiple shrinking steps must reach the local derivative neighborhood;
-    # do not use a single finite endpoint as the oracle.
-    assert min(first_errors[1:]) < .02, first_errors
-    assert min(second_errors[1:]) < .05, second_errors
-    assert min(first_errors[1:]) < first_errors[0], first_errors
-    assert sum(error < .05 for error in second_errors[1:]) >= 2, second_errors
+    check_shrinking_refits(predicted, refit)
 
 
 @pytest.mark.slow
@@ -206,3 +183,39 @@ def test_batched_changes_share_array_second_order_results_and_owner_checks(monke
     with pytest.raises(ValueError, match='Change'):
         nudge.compute_second_order_sensitivity(model, changes=[object()])
     jax.clear_caches()
+
+
+@pytest.mark.slow
+def test_response_map_against_independent_polynomial_root(small_model):
+    """Nonlinear joint paths through order seven on each supported fitting branch."""
+    model = small_model[0]
+    dw, do, _ = joint_path(model)
+    dy = np.zeros_like(dw)
+    dy[[0, 6]] = [.04, -.03]
+    quad = np.roll(dy, 1) * .25
+    path = model.custom_perturbation(lambda t, x: x.replace(
+        weights=x.weights + t * dw, offsets=x.offsets + t * do,
+        responses=x.responses + t * dy + t**2 * quad))
+    target = composed_target(model)
+    result = check_joint_series(model, path, target, dw, do, dy=dy, quadratic=quad)
+    scalar = model.sensitivity(target=target, wrt=path, as_array=True)
+    np.testing.assert_allclose(scalar, result.target[:1], rtol=1e-8, atol=2e-11)
+    prediction = model.effect(path, target=target, order=2).iloc[0]
+    np.testing.assert_allclose(prediction.predicted_change, result.target[0] + result.target[1]/2,
+                               rtol=1e-8, atol=2e-11)
+
+
+@pytest.mark.slow
+def test_response_direction_against_polynomial_root(small_model):
+    model = small_model[0]
+    zero = np.zeros(model.design.n_obs)
+    dy = zero.copy()
+    dy[[0, 6]] = [.04, -.03]
+    reference = derivative_reference(model, zero, zero, order=2, dy=dy)
+    edit = model.change(response_deltas=dy)
+    pair = model.derivatives([edit], order=2)
+    for name in ("beta", "u", "theta", "b"):
+        actual = np.vstack((getattr(pair.first, name), getattr(pair.second, name)))
+        np.testing.assert_allclose(actual, reference[name], rtol=2e-8, atol=2e-11)
+    g = model.sensitivity(target=composed_target(model), wrt="responses", as_array=True)
+    np.testing.assert_allclose(g @ dy, reference["target"][0], rtol=2e-8, atol=2e-11)

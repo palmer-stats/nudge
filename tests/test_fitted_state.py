@@ -12,6 +12,7 @@ import pytest
     ("binomial", [0., 1.], None, [0., 1.], [1., 1.], False),
     ("binomial", [[2., 3.], [0., 0.]], [2., 1.], [.4, 0.], [5., 0.], False),
     ("binomial", [.4, .75], [5., 4.], [.4, .75], [5., 4.], True),
+    ("binomial", [16/49, 17/50], [49., 50.], [16/49, 17/50], [49., 50.], True),
     ("binomial", [.4, .75], [0., 4.], [0., .75], [0., 4.], True),
 ])
 def test_normalized_responses_keep_original_encoding_meaning(family, raw, weights,

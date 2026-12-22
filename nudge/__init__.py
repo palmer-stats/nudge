@@ -10,16 +10,17 @@ from nudge.api.array_queries import (
     ScalarSensitivity,
     SecondOrderSensitivity,
     TargetCurvature,
-    compute_casewise_sensitivity,
     compute_directional_sensitivity,
-    compute_offset_sensitivity,
     compute_scalar_sensitivity,
     compute_second_order_sensitivity,
 )
+from nudge.api.changes import Change
 from nudge.api.model import SensitivityModel, prepare_sensitivity_model
 from nudge.api.model_queries import DerivativeSeries
+from nudge.api.perturbations import PathDirection, Perturbation
 from nudge.api.targets import Target
 from nudge.constants import CalculationSettings
+from nudge.fitted.inputs import Inputs, TargetValues
 from nudge.runtime import configure as configure_runtime
 
 if TYPE_CHECKING:
@@ -32,11 +33,11 @@ if TYPE_CHECKING:
 __all__ = [
     "CalculationSettings", "configure_runtime", "SensitivityModel",
     "prepare_sensitivity_model", "DerivativeSeries", "Target",
+    "Change", "Inputs", "TargetValues", "Perturbation", "PathDirection",
     "CasewiseSensitivity", "DirectionalSensitivity", "ScalarSensitivity",
     "SecondOrderSensitivity", "TargetCurvature",
-    "compute_casewise_sensitivity", "compute_directional_sensitivity",
-    "compute_offset_sensitivity", "compute_scalar_sensitivity",
-    "compute_second_order_sensitivity",
+    "compute_directional_sensitivity",
+    "compute_scalar_sensitivity", "compute_second_order_sensitivity",
     "fit_bundle", "make_fit_control", "WeightedRefitter",
 ]
 

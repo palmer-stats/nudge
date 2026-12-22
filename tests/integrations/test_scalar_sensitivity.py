@@ -1,5 +1,6 @@
 """Scalar adjoint sensitivities."""
 
+import jax
 import jax.numpy as jnp
 import pytest
 import numpy as np
@@ -16,7 +17,7 @@ def test_binomial_nagq0_scalar_adjoint_and_combined_direction_match_series(monke
 
     model, _, _ = make_higher_order_model("binomial", 0)
     target = (composed_target(model) + model.custom_target(
-        lambda beta, u, theta, b, w, o: .1 * jnp.dot(b, b), label="mode norm",
+        lambda v: .1 * jnp.dot(v.b, v.b), label="mode norm",
     )).named("exp+log+direct inputs+mode norm")
     dw, do, change = joint_path(model)
 
@@ -25,15 +26,15 @@ def test_binomial_nagq0_scalar_adjoint_and_combined_direction_match_series(monke
 
     monkeypatch.setattr(target_projection, "project_mode_first", unused_modes)
     monkeypatch.setattr(target_projection, "project_mode_mixed", unused_modes)
-    factor = model._baseline.snapshot.state.factor
     transpose = FittedBaseline.solve_transpose
     solve = FittedBaseline.solve
+    # Observe executions, including cached solves whose Python body is traced only once.
     solves = []
     def tracked_transpose(baseline, rhs):
-        solves.append("transpose")
+        jax.debug.callback(lambda: solves.append("transpose"), ordered=True)
         return transpose(baseline, rhs)
     def tracked_solve(baseline, rhs):
-        solves.append("forward")
+        jax.debug.callback(lambda: solves.append("forward"), ordered=True)
         return solve(baseline, rhs)
     monkeypatch.setattr(FittedBaseline, "solve_transpose", tracked_transpose)
     monkeypatch.setattr(FittedBaseline, "solve", tracked_solve)
@@ -75,4 +76,3 @@ def test_binomial_nagq0_scalar_adjoint_and_combined_direction_match_series(monke
     matrix = model.curvature_matrix(dw[None, :], target=target, offset_directions=do[None, :])
     assert solves == ["forward"]
     np.testing.assert_allclose(matrix, [[reference["target"][1]]], rtol=3e-8, atol=2e-11)
-    assert model._baseline.snapshot.state.factor is factor

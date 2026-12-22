@@ -1,5 +1,9 @@
 # Sensitivity user guide
 
+This guide follows a fitted model from individual case rankings to joint
+changes in weights, offsets and responses. For argument shapes, units and
+return values, see the [API reference](api.md#changes-and-queries).
+
 ## R to Python
 
 Save a Gaussian ML fit or a binomial/Poisson fit with `nAGQ=0` or `1` in R:
@@ -36,7 +40,7 @@ print(model.effect(change, target=target, order=2).to_string(index=False))
 
 ### lme4 correspondence
 
-Use `model.state()` for copies of fitted parameters and `model.diagnostics()`
+Use `model.fit_state()` for copies of fitted parameters and `model.diagnostics()`
 to inspect optimizer status, stationarity, solve accuracy and safeguard activity.
 See the [API reference](api.md#prepare-a-model) for preparation options and
 [backend](backend.md#preparation-and-solves) for factor repair and failure conditions.
@@ -72,15 +76,20 @@ subject_mode = model.target("random", "Subject / 308 / (Intercept)")
 print(model.rank(target=subject_sd, by="Subject", keep=0.5).to_string(index=False))
 ```
 
-`keep=0.5` halves original weights; `keep=0` sets them to zero. Selected rows
+`keep=0.5` halves original weights, `keep=0` sets them to zero and `keep=2`
+doubles them. Both `weight_change` and `rank` allow any finite nonnegative
+multiplier. An additive `weight_deltas` entry uses raw weight units. Selected rows
 change jointly relative to the original fit. Gaussian zero weighting retains
 the original row count, so it differs from deleting rows.
 
-For binomial proportions with trial-count weights, use offset queries.
-Case-weight derivatives and nonzero weight changes require fixed counts,
-such as a `cbind(successes, failures)` response fitted in R. Zero-trial rows
-have zero contribution. For R factors, the first level represents failure and
-other levels success; plain numeric binomial values must lie in `[0,1]`.
+For a binary response, one row represents one trial and the weights are case
+weights. For R factors, the first level represents failure and other levels
+represent success. If a binomial vector contains any proportion strictly
+between zero and one, its weights specify fixed trial counts. In that case
+use offset or response queries. For grouped observations, supply
+`cbind(successes, failures)` to distinguish trial counts from case weights
+even when every observed proportion is zero or one. Rows with zero trials
+contribute nothing to the likelihood.
 
 `sensitivity` returns local derivatives, `rank` screens first-order predictions,
 and `effect` gives a Taylor prediction. Check selected finite changes by refitting
@@ -108,7 +117,7 @@ print(model.effect(change, target=contrast, order=2).to_string(index=False))
 
 The complete expression is differentiated, including changes to fitted
 denominators and product/quotient curvature. Target operands vary with the fit;
-numeric constants, including captured values from `model.state()`, stay fixed.
+numeric constants, including captured values from `model.fit_state()`, stay fixed.
 Combine targets before querying effects.
 
 Zero literal denominators fail at construction. Zero target denominators or
@@ -119,16 +128,6 @@ ratios valid at baseline can fail under finite changes.
 Arrays, booleans, complex constants, NumPy ufunc calls, and targets from another
 model are unsupported operands. Use `float(value)` to freeze a scalar array
 as a constant.
-
-Use `custom_target` for full parameter arrays or direct weight/offset dependence.
-
-```python
-squared_days = model.custom_target(
-    lambda beta, u, theta, b, weights, offsets: beta[1] ** 2,
-    label="Squared Days coefficient",  # beta[1] is Days in this specific fit.
-)
-print(model.effect(change, target=squared_days, order=2).to_string(index=False))
-```
 
 ### Callable combinations and directional orders
 
@@ -141,36 +140,67 @@ import jax.numpy as jnp
 
 combined = model.combine(
     lambda a, s, c: jnp.exp(c * a) + jnp.log(s),
-    model.target("fixed", 0), model.target("sd", 0), 0.3,
-    label="exp(0.3 * beta[0]) + log(sd[0])",
+    fixed_slope, subject_sd, 0.3,
+    label="exp(0.3 * Days) + log(subject SD)",
 )
-change = model.weight_change(rows=[0, 2, 5], keep=0.5)
-series = model.derivatives(change, order=7, target=combined)
-seventh_beta = series.beta[6]
-seventh_target = series.target[6]
+series = model.derivatives(leading_change, order=4, target=combined)
+print(series.target[3])
 ```
 
-Each series entry is the actual derivative: index 0 is first order, and the
-baseline is available separately as `target_value`. Derivative results are
-writable NumPy arrays.
+`series.target[3]` gives the fourth derivative along the joint change.
+The baseline is `series.target_value`. For a prediction alone, call
+`model.effect(leading_change, target=combined, order=4)`. It divides each
+derivative by its factorial and sums the terms at `t=1`. Choose the call
+that gives the quantity you need. Each computes the directional series.
 
-When only a Taylor prediction is needed, use `effect` instead of `derivatives`:
+Use a smooth JAX function whose intermediate values are finite at the
+baseline. See the [API reference](api.md#changes-and-queries) for derivative
+orders and the [numerical checks](backend.md#accuracy-checks-and-cost) for
+tested workloads and first-use cost.
+
+## Response sensitivity
+
+A residual changes both through the observation and through the fitted mean.
+Use the live inputs in a `nudge.TargetValues` callback to include the direct
+term. Here the Gaussian response at row 0 changes by 0.1.
 
 ```python
-prediction = model.effect(change, target=combined, order=7)
+observed = model.custom_target(
+    lambda v: v.inputs.responses[0], label="First observation",
+)
+residual = observed - model.target("mean", 0)
+g = model.sensitivity(target=residual, wrt="responses", as_array=True)
+edit = model.response_change(rows=[0], add=.1)
+print(model.effect(edit, target=residual, order=2))
 ```
 
-`effect` divides the kth derivative by k! and sums the
-terms at t=1. For orders above two, `higher_order_correction` contains
-terms 3 onward, alongside `first_order_change` and `second_order_correction`.
+The first entry of `g` includes +1 from the observation. Selecting
+`rows=[5, 1, 5]` preserves order and duplicates. For a group moving
+together, sum the derivatives of its rows, or use a row of a direction
+matrix for the fitted-state response.
 
-The function must be traceable and smooth through the requested order at the
-baseline. Non-scalar, complex or nonfinite values and invalid baseline domains
-raise errors. Smoothness of an arbitrary callback remains the caller's
-responsibility. A positive integral order is required; booleans and floating
-values are rejected. There is no fixed order cap; native tests cover orders
-1 through 7. See [accuracy checks and cost](backend.md#accuracy-checks-and-cost)
-for tested workloads and first-use cost.
+For Poisson data one unit is a count. For grouped binomial data compare
+rows on the scale of the question. A common change in success proportion
+uses the default. To replace one failure by one success at fixed trials,
+pass `response_units="successes"` to both `sensitivity` and `response_change`.
+The two scales coincide for binary responses. A finite flip may differ
+from its local prediction. The [API example](api.md#input-values-and-units)
+checks a one-success change in grouped data with `WeightedRefitter`.
+
+## Smooth scenarios
+
+The [calibration example](../examples/custom_perturbation.py) changes the
+case weights in the grouped binomial `cbpp` model. Each weight is multiplied
+by `size ** a[0]` and, in period 2, by `exp(a[1])`. The weights are then
+rescaled to their original sum. The number of trials in each row stays fixed.
+Run `python -m examples.custom_perturbation` from the repository root to see
+the gradient, mixed derivative and fourth-order prediction for the herd
+random-intercept standard deviation.
+
+The mixed derivative includes the effect of normalizing the weights.
+`path.along([.1, -.15])` follows both tilts together. Its `endpoint_change()`
+gives the same final weights for a native refit. The straight path to those
+weights can have different derivatives. See [smooth perturbations](api.md#smooth-perturbations).
 
 ## Offset sensitivity
 

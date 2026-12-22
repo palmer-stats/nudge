@@ -12,14 +12,14 @@ from numpy.typing import ArrayLike, NDArray
 import jax.numpy as jnp
 import numpy as np
 
-from nudge.api import changes, model_queries, reporting, targets
+from nudge.api import changes, model_queries, perturbations, reporting, targets
 from nudge.constants import CalculationSettings
 from nudge.fitted.design import FittedDesign
 from nudge.fitted.family import _normalize_mode, _validate_n_agq
 from nudge.fitted.state import FittedState
 from nudge.lme4.results import Lme4FitResult, Lme4ModelBundle
 from nudge.sensitivity.baseline import FittedBaseline, prepare_fitted_baseline
-from nudge.validation import _validated_indices, float_vector
+from nudge.validation import _contains_boolean, _validated_indices, float_vector
 
 if TYPE_CHECKING:
     from nudge.sparse.cholesky import SparseFactor
@@ -65,9 +65,12 @@ class SensitivityModel:
     target = targets.target
     custom_target = targets.custom_target
     combine = targets.combine
+    inputs = changes.inputs
+    custom_perturbation = perturbations.custom_perturbation
     change = changes.change
     weight_change = changes.weight_change
     offset_change = changes.offset_change
+    response_change = changes.response_change
     sensitivity = model_queries.sensitivity
     rank = model_queries.rank
     effect = model_queries.effect
@@ -135,7 +138,7 @@ class SensitivityModel:
 
         def coordinate(name: str, size: int) -> Array:
             value = state[name]
-            if value is None or np.asarray(value).dtype.kind == "b":
+            if value is None or _contains_boolean(value):
                 raise ValueError(f"{name} must contain real fitted coordinates.")
             return jnp.array(float_vector(value, name, size), copy=True)
 

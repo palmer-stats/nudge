@@ -14,6 +14,7 @@ import numpy as np
 
 from nudge.constants import CalculationSettings
 from nudge.fitted.design import FittedDesign
+from nudge.fitted.inputs import Inputs
 from nudge.fitted.family import GLMMFamily
 from nudge.fitted.state import FittedState
 from nudge.sensitivity.implicit_derivatives import PathPoint
@@ -46,11 +47,17 @@ class FittedSnapshot:
 
     @cached_property
     def point(self) -> PathPoint:
-        """One packed numerical baseline (Psi, raw weights, total offsets)."""
-        state, design = self.state, self.design
+        """Packed fitted coordinates and the immutable observation inputs."""
+        state = self.state
         with jax.ensure_compile_time_eval():
-            return (jnp.concatenate((state.beta, state.u, state.theta)),
-                    design.weights, design.offset)
+            return jnp.concatenate((state.beta, state.u, state.theta)), self.inputs
+
+    @cached_property
+    def inputs(self) -> Inputs:
+        """Immutable baseline leaves shared by input maps and numerical projections."""
+        with jax.ensure_compile_time_eval():
+            return Inputs(jnp.asarray(self.design.weights), jnp.asarray(self.design.offset),
+                          jnp.asarray(self.design.response.y))
 
     @cached_property
     def solve_factor(self) -> Callable[[ArrayLike], NDArray[np.float64]]:

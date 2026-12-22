@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import cast
 import os
+import warnings
 
 from numpy.typing import ArrayLike
 from rpy2.robjects.methods import RS4
@@ -87,6 +88,20 @@ def _bundle_from_imported_fit(fit: RS4) -> Lme4ModelBundle:
         )
     if family.name == "gaussian" and bool(_get_lme4().isREML(fit)[0]):
         raise ValueError("Gaussian REML fits are unsupported; fit the model with REML=FALSE.")
+    if family.name == "binomial":
+        # The fitted response retains lme4's internal counts, including the
+        # explicit counts used by Nudge for small binary case weights.
+        response = fit.slots["resp"]
+        field = ro.r["$"]
+        at_risk = calls._binary_weight_risk()
+        if at_risk(field(response, "y"), field(response, "weights"), field(response, "n"))[0]:
+            warnings.warn(
+                "Imported binomial fit has a positive case weight at or below 0.5. "
+                "lme4 may have omitted that row from the likelihood despite convergence. "
+                "Estimates are unchanged. For reliable sensitivities, refit from the "
+                "original formula, data and weights with Nudge.",
+                stacklevel=3,
+            )
     formula = " ".join(str(part) for part in ro.r["deparse"](stats.formula(fit)))
     return _bundle_from_owned_fit(fit, formula=formula, family=family)
 

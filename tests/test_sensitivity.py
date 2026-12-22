@@ -319,7 +319,8 @@ def test_guarded_conditional_criterion_matches_independent_formula(family):
         return beta + t * .2, u + t * jnp.array([.1,-.1]), weights + t * .1, offsets + t * .3
     def production(t):
         b, v, w, o = coordinates(t)
-        return equations_ad_conditional.conditional_deviance(theta, b, v, w, snapshot, offset=o)
+        inputs = snapshot.inputs.replace(weights=w, offsets=o)
+        return equations_ad_conditional.conditional_deviance(theta, b, v, inputs, snapshot)
     def reference(t):
         b, v, w, o = coordinates(t)
         predictor = X @ b + B @ v + o
